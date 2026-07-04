@@ -63,3 +63,17 @@ credentials — central to the privacy model, uncovered by anyone else, reuses m
 | 4.3 | `overlay::base64` — RFC 4648 encode/decode | 5 fail /1 | 6/6 ✅ | RFC 4648 §10 vectors + binary round-trip; rejects bad length/char/mid-padding. |
 | 4.4 | `overlay::turn` — coturn REST-API creds: `mint` + `verify` | 5 fail /2 | 7/7 ✅ | `username=<expiry>:<session>`, `password=base64(HMAC(username,secret))`; expiry check + **constant-time** compare; rejects expired/wrong-secret/tampered/malformed. |
 | 4.5 | `cargo test` (full) + `cargo clippy --lib` | ✅ | **77 unit + 1 doctest pass.** Clippy: fixed 1 lint (`is_multiple_of`) → **0 warnings**. |
+| 4.6 | Verified release too: `cargo test --release` (my branch) | ✅ | 77 unit + 1 doctest green in release; debug+release both clean. |
+
+## Round 5 — Merge into the (now-compiling) main tree + verify
+
+User confirmed the other agent's bridge now builds (`axum` fetched) and chose "merge modules + verify".
+
+| Step | Action | Result | Note |
+|------|--------|--------|------|
+| 5.1 | `cargo check` on main tree | ✅ | Other agent's `shadowpeer` bridge now compiles (axum available). Integration unblocked. |
+| 5.2 | Copy `src/overlay/` + `docs/shadowpeer_overlay.md` into main tree; add `pub mod overlay;` to its `lib.rs` | ✅ | No bridge behavior changed; additive. |
+| 5.3 | Fix doctest crate path | ❌→✅ | First guessed `bridge` (misread grep: `[[bin]] name="bridge"`); `[lib]` has no name ⇒ lib crate = package `shadowpeer`. Corrected doctest to `shadowpeer::overlay`. |
+| 5.4 | `cargo test --features bridge-bin` (lib + bin + doctests) | ✅ | **82 unit + 1 doctest pass** (73 overlay + 9 bridge coexist); feature-gated `bridge` bin builds with overlay present. |
+| 5.5 | `cargo clippy --lib --features bridge-bin` | ✅ | 0 overlay warnings. |
+| 5.6 | Left main-tree merge **uncommitted** | 📝 | Additions (`src/overlay/`, `src/lib.rs +3`, `docs/shadowpeer_overlay.md`) sit beside the other agent's uncommitted bridge; user commits the combined state. Overlay also remains safe on branch `shadowpeer-overlay`. |
