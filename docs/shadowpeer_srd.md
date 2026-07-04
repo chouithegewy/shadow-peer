@@ -41,7 +41,7 @@ Actors:
 
 Current repository state:
 
-- A Rust bridge binary accepts magnet links, sanitizes UDP trackers for Tor compatibility, starts or uses an Arti SOCKS proxy, downloads selected video files through `librqbit`, and serves HTTP range media from local cache.
+- A native Rust bridge binary accepts magnet links, requires a valid `xt` topic hash, sanitizes non-compatible discovery sources for Tor compatibility, starts or uses an Arti SOCKS proxy, dispatches work through a `ShadowPeerWorker` boundary backed by `librqbit`, and serves streamed HTTP range media from local cache through Axum/Tokio.
 - The browser UI is a local bridge player, not yet a private WebRTC swarm client.
 - There is no production coordinator, auth layer, TURN integration, or piece exchange protocol implementation yet.
 
@@ -96,7 +96,7 @@ SRD-FR-016: The system shall support a libtorrent-rasterbar or qBittorrent-backe
 
 Current MVP mapping:
 
-- `src/bridge/mod.rs` implements a single local worker path with `librqbit`, Arti SOCKS, DHT disabled, UPnP disabled, and HTTP/HTTPS-compatible source validation.
+- `src/bridge/worker.rs` and `src/bridge/torrent.rs` implement a single local worker path with `librqbit`, Arti SOCKS, DHT disabled, UPnP disabled, and HTTP/HTTPS-compatible source validation.
 
 ### 5.3 Browser Private Swarm
 

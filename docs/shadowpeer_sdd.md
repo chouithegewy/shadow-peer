@@ -40,10 +40,17 @@ Design boundaries:
 
 ## 3. Current Implementation Snapshot
 
-Current code is an M1-style local bridge:
+Current code is an M1-style local bridge under the `shadowpeer` crate:
 
-- [src/bin/bridge.rs](../src/bin/bridge.rs): CLI entry point for checks, magnet sanitization, and local HTTP server startup.
-- [src/bridge/mod.rs](../src/bridge/mod.rs): bridge config, Arti SOCKS startup, magnet sanitization, job manager, `librqbit` download path, HTTP routing, and range media serving.
+- [src/bin/bridge.rs](../src/bin/bridge.rs): native-only CLI entry point for checks, magnet sanitization, and local HTTP server startup.
+- [src/bridge/config.rs](../src/bridge/config.rs): bridge config and safety validation.
+- [src/bridge/proxy.rs](../src/bridge/proxy.rs): Arti SOCKS startup and reachability checks.
+- [src/bridge/magnet.rs](../src/bridge/magnet.rs): required `xt` validation plus Tor-compatible source sanitization.
+- [src/bridge/job.rs](../src/bridge/job.rs): in-memory job state and worker dispatch.
+- [src/bridge/worker.rs](../src/bridge/worker.rs): `ShadowPeerWorker` boundary and current `rqbit` worker implementation.
+- [src/bridge/torrent.rs](../src/bridge/torrent.rs): `librqbit` download path with DHT/UPnP disabled.
+- [src/bridge/http.rs](../src/bridge/http.rs): Axum/Tokio HTTP API and media routing.
+- [src/bridge/media.rs](../src/bridge/media.rs): streamed HTTP range media responses.
 - [index.html](../index.html): browser player UI for creating a job, polling status, and playing `/media/<job-id>`.
 - [src/lib.rs](../src/lib.rs): wasm endpoint race demo plus non-wasm bridge module export.
 
