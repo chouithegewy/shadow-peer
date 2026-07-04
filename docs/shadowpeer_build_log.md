@@ -37,3 +37,15 @@ Method: write tests + minimal stub, run to watch it fail for the right reason, i
 | 2.2 | `overlay::layout` — piece geometry (count, short final piece, block bounds) | 4 fail /2 | 6/6 ✅ | `block_in_bounds` uses `checked_add` → rejects offset+len overflow. Shared by protocol + verify. |
 | 2.3 | `overlay::sha1` — hand-rolled SHA-1 (FIPS 180-4) | 4 fail /0 | 4/4 ✅ | Verified vs NIST vectors incl. million-'a' multi-block. Dep-free, wasm-safe. |
 | 2.4 | `overlay::verify` — `PieceVerifier` (hash check) + `PieceAssembler` (out-of-order/duplicate blocks) | 8 fail /2 | 10/10 ✅ | Compile-fix: derive `Debug` on `PieceVerifier` for `unwrap_err`. Piece marked good only on full-hash match (SRD-FR-025). |
+| 2.5 | `overlay::protocol` — messages + compact **binary** codec + `PiecePolicy::validate` | 13 fail /1 | 14/14 ✅ | Resolves SDD open decision #4 → binary (no base64 on block payloads). Bounds-checked `Reader` → truncated/unknown-tag/trailing-bytes rejected, never panics. Validates job/piece/offset/size (SRD-FR-023..027). |
+| 2.6 | `overlay::score` — `Scoreboard` sender scoring + ban | 7 fail /0 | 7/7 ✅ | `now` passed in (deterministic, no clock). Invalid pieces/violations → ban with TTL expiry (SRD-FR-022). |
+| 2.7 | `overlay::job` — full `JobState` machine + guarded transitions | 6 fail /2 | 8/8 ✅ | 8 states, legal-transition table (SDD §5); terminal states reject moves; bridge's 4-state manager is a subset. |
+
+## Round 3 — Integration & verification
+
+| Step | Action | Result | Note |
+|------|--------|--------|------|
+| 3.1 | Wire `pub mod overlay` into `lib.rs`; add executable doctest (decode→validate→assemble→verify→score) | ✅ | Doctest doubles as the integration test + usage docs. |
+| 3.2 | `cargo test` (full: lib + bin + doc) | ✅ | **61 unit + 1 doctest pass, 0 fail.** (4 pre-existing bridge + 57 new overlay.) |
+| 3.3 | `cargo clippy --lib` | ✅ | Zero warnings across overlay. |
+| 3.4 | Operator/overlay README + finish branch | 📝 | See `docs/shadowpeer_overlay.md`. Overlay is additive; merges onto whichever `bridge` the other agent lands (only overlap: one `pub mod overlay;` line in `lib.rs`). |
