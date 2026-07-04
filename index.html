@@ -1,0 +1,266 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Tor Torrent Bridge Player</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+        background: #f6f4ef;
+        color: #202124;
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        margin: 0;
+        min-height: 100vh;
+        background: #f6f4ef;
+      }
+
+      main {
+        width: min(1100px, calc(100vw - 32px));
+        margin: 0 auto;
+        padding: 28px 0;
+      }
+
+      header {
+        display: flex;
+        align-items: baseline;
+        justify-content: space-between;
+        gap: 16px;
+        margin-bottom: 18px;
+      }
+
+      h1 {
+        margin: 0;
+        font-size: 1.35rem;
+        font-weight: 680;
+        letter-spacing: 0;
+      }
+
+      #state {
+        min-width: 112px;
+        padding: 6px 10px;
+        border: 1px solid #b9b4a8;
+        background: #ffffff;
+        font-size: 0.82rem;
+        font-weight: 650;
+        text-align: center;
+      }
+
+      video {
+        display: block;
+        width: 100%;
+        aspect-ratio: 16 / 9;
+        background: #111111;
+        border: 1px solid #202124;
+      }
+
+      form {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) auto;
+        gap: 10px;
+        margin-top: 16px;
+      }
+
+      textarea {
+        width: 100%;
+        min-height: 92px;
+        resize: vertical;
+        border: 1px solid #b9b4a8;
+        background: #ffffff;
+        color: #202124;
+        padding: 10px 12px;
+        font: 0.92rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+
+      button {
+        align-self: stretch;
+        min-width: 128px;
+        border: 1px solid #175c4c;
+        background: #1f7a65;
+        color: #ffffff;
+        font: inherit;
+        font-weight: 700;
+        cursor: pointer;
+      }
+
+      button:disabled {
+        cursor: not-allowed;
+        opacity: 0.55;
+      }
+
+      #details {
+        display: grid;
+        grid-template-columns: repeat(3, minmax(0, 1fr));
+        gap: 10px;
+        margin-top: 12px;
+      }
+
+      .metric {
+        min-height: 58px;
+        border: 1px solid #d0cbc0;
+        background: #ffffff;
+        padding: 9px 10px;
+      }
+
+      .metric span {
+        display: block;
+        color: #66645f;
+        font-size: 0.76rem;
+        font-weight: 650;
+      }
+
+      .metric strong {
+        display: block;
+        margin-top: 5px;
+        overflow-wrap: anywhere;
+        font-size: 0.95rem;
+      }
+
+      #log {
+        min-height: 92px;
+        margin-top: 10px;
+        border: 1px solid #d0cbc0;
+        background: #ffffff;
+        padding: 10px;
+        overflow: auto;
+        font: 0.84rem ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+        white-space: pre-wrap;
+      }
+
+      @media (max-width: 720px) {
+        main {
+          width: min(100vw - 20px, 1100px);
+          padding: 16px 0;
+        }
+
+        header,
+        form,
+        #details {
+          grid-template-columns: 1fr;
+        }
+
+        header {
+          display: grid;
+        }
+
+        button {
+          min-height: 46px;
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Tor Torrent Bridge Player</h1>
+        <div id="state">idle</div>
+      </header>
+
+      <video id="player" controls preload="metadata"></video>
+
+      <form id="job-form">
+        <textarea id="magnet" name="magnet" spellcheck="false" placeholder="magnet:?xt=urn:btih:..."></textarea>
+        <button id="start" type="submit">Start</button>
+      </form>
+
+      <section id="details" aria-live="polite">
+        <div class="metric">
+          <span>Job</span>
+          <strong id="job-id">none</strong>
+        </div>
+        <div class="metric">
+          <span>UDP Trackers Dropped</span>
+          <strong id="udp-count">0</strong>
+        </div>
+        <div class="metric">
+          <span>Media</span>
+          <strong id="media-state">not ready</strong>
+        </div>
+      </section>
+
+      <pre id="log"></pre>
+    </main>
+
+    <script>
+      const form = document.querySelector('#job-form');
+      const magnetInput = document.querySelector('#magnet');
+      const startButton = document.querySelector('#start');
+      const state = document.querySelector('#state');
+      const jobId = document.querySelector('#job-id');
+      const udpCount = document.querySelector('#udp-count');
+      const mediaState = document.querySelector('#media-state');
+      const log = document.querySelector('#log');
+      const player = document.querySelector('#player');
+
+      let pollTimer = 0;
+
+      form.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const magnet = magnetInput.value.trim();
+        if (!magnet) return;
+
+        startButton.disabled = true;
+        state.textContent = 'starting';
+        log.textContent = '';
+
+        try {
+          const response = await fetch('/api/jobs', {
+            method: 'POST',
+            headers: { 'Content-Type': 'text/plain' },
+            body: magnet
+          });
+          const payload = await response.json();
+          if (!response.ok) throw new Error(payload.error || 'request failed');
+          renderJob(payload);
+          pollJob(payload.id);
+        } catch (error) {
+          state.textContent = 'failed';
+          log.textContent = error.message;
+          startButton.disabled = false;
+        }
+      });
+
+      function pollJob(id) {
+        clearTimeout(pollTimer);
+        pollTimer = setTimeout(async () => {
+          try {
+            const response = await fetch(`/api/jobs/${id}`);
+            const payload = await response.json();
+            if (!response.ok) throw new Error(payload.error || 'request failed');
+            renderJob(payload);
+            if (payload.state !== 'ready' && payload.state !== 'failed') {
+              pollJob(id);
+            } else {
+              startButton.disabled = false;
+            }
+          } catch (error) {
+            state.textContent = 'failed';
+            log.textContent = error.message;
+            startButton.disabled = false;
+          }
+        }, 1200);
+      }
+
+      function renderJob(job) {
+        state.textContent = job.state;
+        jobId.textContent = job.id || 'none';
+        udpCount.textContent = String(job.droppedUdpTrackers || 0);
+        mediaState.textContent = job.mediaPath ? 'ready' : 'not ready';
+        log.textContent = [job.error, ...(job.log || [])].filter(Boolean).join('\n');
+
+        if (job.mediaPath && player.dataset.src !== job.mediaPath) {
+          player.dataset.src = job.mediaPath;
+          player.src = job.mediaPath;
+          player.load();
+        }
+      }
+    </script>
+  </body>
+</html>
