@@ -13,3 +13,27 @@ Scope & rationale: [specs/2026-07-03-shadowpeer-implementation-scope-design.md](
 | 0.3 | Independent analysis → scope doc | 📝 | Private TURN swarm = weakest ROI, build last; extract its pure-logic core (protocol/verify/score) now. Streaming playback = biggest unscheduled win. |
 | 0.4 | `cargo test --no-run` (baseline compile) | ✅ | exit 0. |
 | 0.5 | `cargo test` | ✅ | 4 passed (magnet sanitize x2, range parse, bind guard); 0 failed. |
+| 0.6 | Baseline commit on `main`; branch `shadowpeer-impl`; commit scope+log | ✅ | Clean diff base for my work. |
+
+## Round 1 — Collision detected → isolate + re-scope
+
+| Step | Action | Result | Note |
+|------|--------|--------|------|
+| 1.1 | Began splitting `bridge/mod.rs` → wrote config/magnet/http/proxy/torrent/util | ✅ | Leaf modules authored. |
+| 1.2 | Harness reports `config.rs`, `magnet.rs`, `http.rs` modified externally; tracked files `bin/bridge.rs`, `mod.rs`, `Cargo.toml` show `M` though **I never touched them** | ❌ | **Concurrent agent** is refactoring the *same* files (its magnet.rs adds info-hash/btmh/base32; its http.rs swaps hand-rolled server for **axum**). Two agents, one working tree = clobbering. |
+| 1.3 | Decision: **cede the `src/bridge/` M1/M2 refactor to the other agent**; isolate my work | 📝 | Continuing in the shared tree is destructive. |
+| 1.4 | `git worktree add ../wasm-router-wt-overlay -b shadowpeer-overlay shadowpeer-impl` | ✅ | Isolated workspace; clean checkout of my baseline (original god-file only). |
+| 1.5 | Re-scope to **complementary** work: the forward-looking ShadowPeer **overlay core** (M4) — piece protocol + hash verification + sender scoring + job state machine — as a **new `src/overlay/` tree**, dependency-free (hand-rolled SHA-1), so it merges cleanly onto whichever `bridge` wins. Drop R6 bridge-endpoint wiring (moving target). | 📝 | Additive, offline-unit-testable, zero file overlap except one `pub mod overlay;` line. |
+| 1.6 | Warm worktree build / re-verify baseline (`cargo test --lib`) | ✅ | 4/4 baseline pass, 18s cold compile. Confirms my dep-free plan builds where the other agent's axum rewrite can't. |
+| 1.7 | Observed: other agent's own log entry in main tree reports its axum build **fails** — offline sandbox can't fetch `axum v0.8.9` | 📝 | Vindicates dependency-free overlay: adds zero downloads. |
+
+## Round 2 — Overlay core (TDD: each module red → green)
+
+Method: write tests + minimal stub, run to watch it fail for the right reason, implement, watch pass. `cargo test --lib overlay::<mod>`.
+
+| Step | Module | red | green | Note |
+|------|--------|-----|-------|------|
+| 2.1 | `overlay::bitfield` — piece-present bits, BT MSB-first layout, spare-bit rejection | 7 fail /1 | 8/8 ✅ | `from_bytes` rejects wrong length + set spare bits (BEP 3) so peers can't smuggle out-of-range claims. |
+| 2.2 | `overlay::layout` — piece geometry (count, short final piece, block bounds) | 4 fail /2 | 6/6 ✅ | `block_in_bounds` uses `checked_add` → rejects offset+len overflow. Shared by protocol + verify. |
+| 2.3 | `overlay::sha1` — hand-rolled SHA-1 (FIPS 180-4) | 4 fail /0 | 4/4 ✅ | Verified vs NIST vectors incl. million-'a' multi-block. Dep-free, wasm-safe. |
+| 2.4 | `overlay::verify` — `PieceVerifier` (hash check) + `PieceAssembler` (out-of-order/duplicate blocks) | 8 fail /2 | 10/10 ✅ | Compile-fix: derive `Debug` on `PieceVerifier` for `unwrap_err`. Piece marked good only on full-hash match (SRD-FR-025). |

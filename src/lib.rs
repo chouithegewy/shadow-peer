@@ -52,3 +52,8 @@ async fn ping_endpoint(url: &'static str) -> Result<(String, f64), JsValue> {
 
 #[cfg(not(target_arch = "wasm32"))]
 pub mod bridge;
+
+/// ShadowPeer private-swarm overlay core: piece protocol, verification, sender
+/// scoring, and the job state machine. Pure logic, no external dependencies, so it
+/// compiles for both the native bridge and a future wasm browser client.
+pub mod overlay;
