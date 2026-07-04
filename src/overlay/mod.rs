@@ -48,12 +48,15 @@
 //! assert!(!board.record("peerA", Event::ValidPiece, 0));
 //! ```
 
+pub mod base64;
 pub mod bitfield;
+pub mod hmac;
 pub mod job;
 pub mod layout;
 pub mod protocol;
 pub mod score;
 pub mod sha1;
+pub mod turn;
 pub mod verify;
 
 pub use bitfield::{Bitfield, BitfieldError};
@@ -61,4 +64,5 @@ pub use job::{InvalidTransition, JobState};
 pub use layout::{LayoutError, PieceLayout};
 pub use protocol::{DecodeError, Envelope, OverlayMessage, PiecePolicy, ProtocolError};
 pub use score::{Event, ScoreConfig, Scoreboard};
+pub use turn::{TurnCredential, TurnError};
 pub use verify::{BlockOutcome, PieceAssembler, PieceOutcome, PieceVerifier, VerifierError};

@@ -4,7 +4,8 @@ Status: implemented (this branch, `shadowpeer-overlay`). Dependency-free, offlin
 
 The overlay core is the security-critical, transport-agnostic heart of the ShadowPeer
 **private browser swarm** (SRD §5.3–5.4, SDD §8): the piece-exchange protocol, its
-validation, client-side hash verification, sender scoring, and the job state machine.
+validation, client-side hash verification, sender scoring, the job state machine, and
+short-lived TURN credential minting (SRD-FR-019).
 
 It is deliberately **pure logic** — no I/O, no async, no external crates — so it:
 
@@ -16,7 +17,7 @@ It is deliberately **pure logic** — no I/O, no async, no external crates — s
   one `pub mod overlay;` line in `src/lib.rs`).
 
 Run it: `cargo test --lib overlay` · `cargo clippy --lib` · docs `cargo doc --open`.
-Current status: **57 overlay unit tests + 1 integration doctest, all green; 0 clippy warnings.**
+Current status: **73 overlay unit tests + 1 integration doctest, all green; 0 clippy warnings.**
 
 ## Module map
 
@@ -29,6 +30,9 @@ Current status: **57 overlay unit tests + 1 integration doctest, all green; 0 cl
 | `overlay::protocol` | Message model, binary codec, policy validation | `Envelope`, `OverlayMessage`, `PiecePolicy` | 14 |
 | `overlay::score` | Sender scoring & banning | `Scoreboard`, `Event` | 7 |
 | `overlay::job` | Job lifecycle state machine | `JobState` | 8 |
+| `overlay::hmac` | HMAC-SHA1 (RFC 2104) | `hmac_sha1()` | 3 |
+| `overlay::base64` | base64 encode/decode (RFC 4648) | `encode`, `decode` | 6 |
+| `overlay::turn` | Short-lived TURN credential mint/verify | `mint`, `verify`, `TurnCredential` | 7 |
 
 ## Security guarantees (what validation rejects)
 
@@ -84,6 +88,23 @@ created → queued → acquiring_metadata → downloading → ready
 `JobState::transition` refuses illegal moves instead of corrupting state. The bridge's
 existing four-state manager (`queued/downloading/ready/failed`) is a strict subset.
 
+## TURN credentials (SRD-FR-019)
+
+`overlay::turn` implements the widely-deployed coturn REST-API scheme
+(draft-uberti-behave-turn-rest), so the coordinator can hand browsers ephemeral,
+self-expiring relay credentials without pushing per-session state to the TURN server:
+
+```text
+username = "<unix-expiry>:<session>"
+password = base64( HMAC-SHA1( username, shared_secret ) )
+```
+
+`mint(secret, session, now, ttl)` produces a `TurnCredential`; `verify(secret, username,
+password, now)` recomputes the HMAC, checks the embedded expiry, and compares in
+**constant time** (`TurnError::{Expired, BadSignature, Malformed}`). The coordinator and
+the TURN deployment share only the secret. Layered on `overlay::hmac` + `overlay::base64`,
+both independently vector-tested (RFC 2202 / RFC 4648), so nothing new is downloaded.
+
 ## How the bridge/coordinator uses this
 
 The overlay core exposes the *decisions*; the bridge owns *transport and storage*:
@@ -94,13 +115,16 @@ The overlay core exposes the *decisions*; the bridge owns *transport and storage
   `PieceVerifier::verify_piece`; `Verified` ⇒ store to OPFS + broadcast `have` +
   `Event::ValidPiece`; `HashMismatch` ⇒ `Event::InvalidPiece`.
 - Coordinator job lifecycle → `JobState::transition`.
+- On browser join / signaling → `turn::mint(secret, session, now, ttl)` to hand out
+  relay credentials; the TURN server validates them with `turn::verify`.
 
 Nothing here contacts the public swarm; it only reasons about pieces already bound to
 trusted torrent metadata from the coordinator (SRD-CR-001).
 
 ## Not in this branch (needs infrastructure, deferred)
 
-TURN credential issuance, live WebRTC signaling transport, OPFS storage bindings, and
-wiring into the bridge HTTP API. Those depend on a deployed TURN server / real browser /
-the concurrent bridge refactor, none of which is verifiable offline. The overlay core is
-built so they are integration wiring, not redesign.
+Live WebRTC signaling transport, a deployed TURN server, OPFS storage bindings, and wiring
+into the bridge HTTP API. Those depend on a running relay / real browser / the concurrent
+bridge refactor, none of which is verifiable offline. TURN *credential* logic is done here
+(`overlay::turn`); only the relay deployment is external. The overlay core is built so what
+remains is integration wiring, not redesign.

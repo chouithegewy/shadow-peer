@@ -49,3 +49,17 @@ Method: write tests + minimal stub, run to watch it fail for the right reason, i
 | 3.2 | `cargo test` (full: lib + bin + doc) | ✅ | **61 unit + 1 doctest pass, 0 fail.** (4 pre-existing bridge + 57 new overlay.) |
 | 3.3 | `cargo clippy --lib` | ✅ | Zero warnings across overlay. |
 | 3.4 | Operator/overlay README + finish branch | 📝 | See `docs/shadowpeer_overlay.md`. Overlay is additive; merges onto whichever `bridge` the other agent lands (only overlap: one `pub mod overlay;` line in `lib.rs`). |
+| 3.5 | Kept branch (Option 3) rather than merge | 📝 | Merge would clobber other agent's uncommitted bridge; no remote for PR. Handed off. |
+
+## Round 4 — TURN credentials (SRD-FR-019)
+
+Continuation. Next-highest offline-verifiable, non-colliding requirement: short-lived TURN
+credentials — central to the privacy model, uncovered by anyone else, reuses my SHA-1.
+
+| Step | Module | red | green | Note |
+|------|--------|-----|-------|------|
+| 4.1 | Re-confirm branch after concurrent agent (main tree: crate renamed `shadowpeer`, bridge split — all **uncommitted**, stalled 12h) | ✅ | My branch untouched, 57 tests green. Continue isolated. |
+| 4.2 | `overlay::hmac` — HMAC-SHA1 (RFC 2104) over my SHA-1 | 3 fail /0 | 3/3 ✅ | Verified vs RFC 2202 TC1 + TC7 (key>block) + Wikipedia vector. |
+| 4.3 | `overlay::base64` — RFC 4648 encode/decode | 5 fail /1 | 6/6 ✅ | RFC 4648 §10 vectors + binary round-trip; rejects bad length/char/mid-padding. |
+| 4.4 | `overlay::turn` — coturn REST-API creds: `mint` + `verify` | 5 fail /2 | 7/7 ✅ | `username=<expiry>:<session>`, `password=base64(HMAC(username,secret))`; expiry check + **constant-time** compare; rejects expired/wrong-secret/tampered/malformed. |
+| 4.5 | `cargo test` (full) + `cargo clippy --lib` | ✅ | **77 unit + 1 doctest pass.** Clippy: fixed 1 lint (`is_multiple_of`) → **0 warnings**. |
