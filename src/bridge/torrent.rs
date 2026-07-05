@@ -25,7 +25,7 @@ pub(crate) fn download_with_rqbit(
         .map_err(|error| format!("failed to create tokio runtime: {error}"))?;
     let source = source.to_string();
     let output_dir = dir.to_path_buf();
-    let proxy_url = format!("socks5h://{socks_addr}");
+    let proxy_url = socks_proxy_url(socks_addr);
 
     runtime.block_on(async move {
         let session_options = SessionOptions {
@@ -80,6 +80,17 @@ pub(crate) fn download_with_rqbit(
     })
 }
 
+/// SOCKS proxy URL for librqbit's session.
+///
+/// The scheme must be exactly `socks5`: librqbit's `SocksProxyConfig::parse`
+/// (stream_connect.rs) rejects anything else — including curl's `socks5h` remote-DNS
+/// variant — which fails `Session::new_with_opts` before any I/O. librqbit resolves each
+/// target to a `SocketAddr` and dials it through the proxy, so there is no `socks5h`
+/// (proxy-side DNS) mode to select here; DNS handling is a separate concern (see egress).
+fn socks_proxy_url(socks_addr: SocketAddr) -> String {
+    format!("socks5://{socks_addr}")
+}
+
 pub(crate) fn find_video_file(dir: &Path) -> Option<PathBuf> {
     let mut stack = vec![dir.to_path_buf()];
 
@@ -118,5 +129,14 @@ mod tests {
         assert!(is_video_path(Path::new("/x/clip.mkv")));
         assert!(!is_video_path(Path::new("/x/readme.txt")));
         assert!(!is_video_path(Path::new("/x/noext")));
+    }
+
+    #[test]
+    fn socks_proxy_url_uses_scheme_librqbit_accepts() {
+        let url = socks_proxy_url("127.0.0.1:9050".parse().unwrap());
+        // librqbit's SocksProxyConfig::parse rejects any scheme != "socks5"
+        // (including curl's "socks5h"), failing Session::new_with_opts.
+        assert_eq!(url, "socks5://127.0.0.1:9050");
+        assert!(!url.starts_with("socks5h://"));
     }
 }
