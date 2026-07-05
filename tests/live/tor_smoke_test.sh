@@ -7,8 +7,10 @@
 #   for the snapshots + assertions (intake counts, ready, range playback, egress covertness).
 #
 # What a green run proves and the DNS caveat it does NOT close are documented in
-# drive_download.py. For a real no-leak guarantee, run this whole script inside a Tor-only
-# network namespace or a Whonix workstation.
+# drive_download.py. For a real no-leak guarantee, run this whole script inside the
+# Tor-only namespace built by tests/live/netns_tor.sh (or a Whonix workstation):
+#     sudo tests/live/netns_tor.sh up
+#     sudo tests/live/netns_tor.sh exec -- env BRIDGE_SKIP_ARTI_START=1 tests/live/tor_smoke_test.sh
 #
 # Env knobs: BRIDGE_PORT (8787), TIMEOUT_SECS (1200), ARTI_BIN, BRIDGE_SKIP_ARTI_START
 # (set =1 if you run Arti yourself). Exit: 0 pass · 1 fail · 2 skipped.
