@@ -85,9 +85,14 @@ a service), **`status`** (prove isolation).
 
 ## 5. Data flow
 
-- **Egress:** `bridge` (ns) → `127.0.0.1:9050` shim → `${HOST_IP}:9050` Arti (root ns) → Tor →
-  internet. DNS resolves at Arti via `socks5h`, so no resolver is needed — or permitted — inside the
-  namespace.
+- **Egress (TCP):** `bridge` (ns) → `127.0.0.1:9050` SOCKS shim → `${HOST_IP}:9050` Arti (root ns)
+  → Tor → internet.
+- **DNS:** librqbit dials a **locally-resolved** `SocketAddr` through `socks5://` — it does *not* use
+  `socks5h` proxy-side DNS (`src/bridge/torrent.rs:85`), so the namespace needs its own resolver.
+  Arti also serves a DNS port on `${HOST_IP}:9053`; an in-namespace stub at `127.0.0.1:53` (netns
+  `resolv.conf` → `nameserver 127.0.0.1`) forwards to it, so names resolve **over Tor** and a resolver
+  leak is impossible — there is no route to any other DNS server. This closes the DNS gap
+  `tests/README.md` records as still-open.
 - **Ingress (browser):** host `127.0.0.1:PORT` → `publish` relay → nested `socat` into the namespace
   → `bridge` `127.0.0.1:PORT`. The relay rides loopback on both ends, so it needs no veth-inbound
   firewall opening.
@@ -96,9 +101,9 @@ a service), **`status`** (prove isolation).
 
 - No default route + no NAT ⇒ any non-SOCKS destination returns *network unreachable* immediately,
   for every process regardless of uid. This is the acceptance-critical property.
-- The nftables ruleset (policy `drop`) permits only `lo`, established/related, and new TCP to
-  `${HOST_IP}:${SOCKS_PORT}`. If `nft` is absent, isolation degrades gracefully to routing-only (a
-  warning is printed).
+- The nftables ruleset (policy `drop`) permits only `lo`, established/related, new TCP to
+  `${HOST_IP}:${SOCKS_PORT}` (SOCKS), and new UDP/TCP to `${HOST_IP}:${SP_DNS_PORT}` (Arti DNS). If
+  `nft` is absent, isolation degrades gracefully to routing-only (a warning is printed).
 - `up` installs an `ERR` trap that runs `down` on any failure, so a partial build never lingers.
 - Arti and the shim are waited on with bounded timeouts; `up` hard-fails (and rolls back) if either
   does not open its port.
@@ -107,6 +112,9 @@ a service), **`status`** (prove isolation).
 ## 7. Security properties & threat-model alignment
 
 - **Closes** the operator-deanonymization gap the smoke test explicitly leaves open.
+- **Also closes the DNS gap:** name resolution is forced through Arti's DNS port and no other DNS
+  route exists, so the `socks5://`/local-resolver DNS leak `tests/README.md` flags is eliminated
+  inside the namespace.
 - **Trust reality unchanged:** this is a leak-containment boundary, not anonymity-from-self. Consistent
   with 2026-07-03 spec §1 and the guardrails in §10.
 - **Residual risks (out of scope):** trust in the chosen Tor exit; a compromised-root host defeats any
@@ -118,7 +126,7 @@ a service), **`status`** (prove isolation).
 | Tier | Where | Checks |
 |------|-------|--------|
 | Offline (CI/sandbox) | this repo, no root | `bash -n`; dispatcher + guards (root-guard message, unknown-command, `--help`); optional `shellcheck` gate |
-| Host acceptance | chilos.dev, root | `status`: **(1)** namespace has no default route, **(2)** a direct `curl`/connect to a public IP is **blocked**, **(3)** SOCKS reachable at `127.0.0.1:9050`, **(4, live)** egress seen as Tor (`check.torproject.org` → `IsTor:true`) |
+| Host acceptance | chilos.dev, root | `status`: **(1)** namespace has no default route, **(2)** a direct `curl`/connect to a public IP is **blocked**, **(3)** SOCKS reachable at `127.0.0.1:9050`, **(4, live)** egress seen as Tor (`check.torproject.org` → `IsTor:true`), **(5)** a direct connection to a public resolver (`1.1.1.1:53`) is **blocked**, **(6, live)** in-namespace resolution works via Arti DNS (`getent hosts check.torproject.org`) |
 | Strengthened Layer-3 | chilos.dev, root | run `tor_smoke_test.sh` **through** the namespace: `netns_tor.sh exec -- env BRIDGE_SKIP_ARTI_START=1 tests/live/tor_smoke_test.sh` |
 
 `status` **is** the acceptance test — assertions (1)–(2) are precisely the guarantee the Layer-3 note
@@ -126,10 +134,13 @@ says it cannot make on its own.
 
 ## 9. Scope of the change
 
-- **New:** `tests/live/netns_tor.sh` (the harness; sketch already in the working tree).
-- **Edits (planned):** a one-line pointer from `tor_smoke_test.sh`'s header and the `tests/README.md`
-  Layer-3 row to this harness, so the documented "run inside a Tor-only namespace" caveat names its
-  tool. Optionally, an offline dispatcher smoke check wired into CI.
+- **New:** `tests/live/netns_tor.sh` — the harness (namespace, veth, host Arti with SOCKS **and DNS**
+  ports, in-namespace SOCKS + DNS shims, nftables lockdown, publish relay). A DNS-less v0 sketch is
+  already in the working tree; the plan's first task brings it up to this spec.
+- **New:** `tests/live/netns_tor_offline_test.sh` — offline contract tests (dispatcher + guards).
+- **Edits (planned):** a pointer from `tor_smoke_test.sh`'s header and the `tests/README.md` Layer-3
+  row to this harness; and, because the namespace now routes DNS over Tor, close the `tests/README.md`
+  "DNS … NOT proven yet" bullet.
 
 ## 10. Non-goals / guardrails
 
