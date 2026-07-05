@@ -322,7 +322,9 @@ cmd_status() {
 }
 
 usage() {
-  sed -n '2,40p' "$0" | sed 's/^#\{0,1\} \{0,1\}//'
+  # Print the header comment block (everything after the shebang, up to the
+  # first non-comment line) so it never truncates when the header grows.
+  awk 'NR==1 { next } /^#/ { sub(/^# ?/, ""); print; next } { exit }' "$0"
 }
 
 case "${1:-}" in
