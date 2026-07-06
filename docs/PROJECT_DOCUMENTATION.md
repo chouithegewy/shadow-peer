@@ -507,15 +507,15 @@ Events: `worker_ready`, `metadata_acquired`, `piece_verified`, `file_ready`, `pr
 | `POST` | `/api/jobs` | `text/plain` magnet link (≤8192 bytes) | `JobSnapshot` JSON | Creates job + starts worker |
 | `GET` | `/api/jobs` | — | `JobSnapshot[]` JSON | All jobs, sorted by ID |
 | `GET` | `/api/jobs/{id}` | — | `JobSnapshot` JSON | 404 if not found |
+| `DELETE` | `/api/jobs/{id}` | — | `JobSnapshot` JSON | Cancels active jobs; 409 for terminal jobs |
+| `GET` | `/api/jobs/{id}/metadata` | — | `JobMetadata` JSON | Sanitized source metadata; per-piece torrent metadata not wired yet |
+| `GET` | `/api/jobs/{id}/pieces` | — | `PieceAvailability` JSON | Media-level availability until coordinator piece maps exist |
 | `GET` | `/media/{id}` | `Range` header (optional) | Video stream (200/206) | 409 if not ready, 404 if not found |
 
 ### Planned (SDD §6)
 
 | Method | Path | Purpose |
 |--------|------|---------|
-| `DELETE` | `/api/jobs/{job_id}` | Cancel job + schedule cleanup |
-| `GET` | `/api/jobs/{job_id}/metadata` | Sanitized torrent metadata |
-| `GET` | `/api/jobs/{job_id}/pieces` | Piece availability summary |
 | `POST` | `/api/jobs/{job_id}/pieces/have` | Report verified browser pieces |
 | `POST` | `/api/jobs/{job_id}/signal` | WebRTC offer/answer/candidate |
 
@@ -525,8 +525,8 @@ Events: `worker_ready`, `metadata_acquired`, `piece_verified`, `file_ready`, `pr
 
 | Milestone | Description | Status |
 |-----------|-------------|--------|
-| **M1** | Server HTTP range MVP (sanitized magnet, proxy download, HTTP range streaming) | ⚠️ Partial (compiles, blocked by offline crate fetch) |
-| **M2** | Coordinator baseline (auth, job APIs, metadata persistence, worker lifecycle) | Not started |
+| **M1** | Server HTTP range MVP (sanitized magnet, proxy download, HTTP range streaming) | ✅ Local build/tests pass |
+| **M2** | Coordinator baseline (auth, job APIs, metadata persistence, worker lifecycle) | ⚠️ Partial (basic job APIs; auth and persistence not wired) |
 | **M3** | Browser verified cache (OPFS/IndexedDB, client-side piece hash verification) | Not started |
 | **M4** | Private browser swarm (TURN-only WebRTC, piece exchange, sender scoring) | Not started |
 | **M5** | Shadow peer scaling (multiple workers per job, per-browser mode) | Not started |

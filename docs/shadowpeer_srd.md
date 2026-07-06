@@ -42,8 +42,10 @@ Actors:
 Current repository state:
 
 - A native Rust bridge binary accepts magnet links, requires a valid `xt` topic hash, sanitizes non-compatible discovery sources for Tor compatibility, starts or uses an Arti SOCKS proxy, dispatches work through a `ShadowPeerWorker` boundary backed by `librqbit`, and serves streamed HTTP range media from local cache through Axum/Tokio.
-- The browser UI is a local bridge player, not yet a private WebRTC swarm client.
-- There is no production coordinator, auth layer, TURN integration, or piece exchange protocol implementation yet.
+- The bridge now has optional bearer-token helper logic, per-IP job creation rate limiting, cancel and TTL expiry paths, a metadata endpoint that can expose acquired torrent metadata, and a media-level piece-availability endpoint.
+- `src/overlay/` implements dependency-free pure logic for the private overlay: binary message codec, policy validation, piece assembly and SHA-1 verification, sender scoring, job state transitions, HMAC/base64 helpers, and coturn-style short-lived TURN credential minting.
+- The browser UI is still a local bridge player, not a private WebRTC swarm client. It does not use OPFS/IndexedDB, MSE, WebRTC, or TURN.
+- There is no durable coordinator store, WebRTC signaling service, deployed TURN integration, browser piece cache, or worker fleet yet.
 
 ## 4. Core Rule
 
@@ -80,6 +82,16 @@ SRD-FR-009: The coordinator shall expose job, health, and media readiness APIs.
 
 SRD-FR-010: The coordinator shall enforce per-user, per-job, and per-IP rate limits.
 
+Current MVP mapping:
+
+- `src/bridge/http.rs` exposes local job, health, metadata, piece-availability, cancel, and media APIs.
+- `src/bridge/auth.rs` and the HTTP middleware provide optional bearer-token enforcement when `BRIDGE_AUTH_TOKEN` is configured.
+- `src/bridge/ratelimit.rs` enforces a per-IP creation limit for `POST /api/jobs`; per-user, per-job, signaling, media-read, and piece-message limits are not implemented.
+- Job state is in memory and includes `queued`, `acquiring_metadata`, `downloading`, `ready`, `failed`, `canceled`, and `expired`; `created` is represented only in the pure overlay state machine, not as a persisted bridge state.
+- The metadata endpoint returns sanitized source information and can return acquired torrent name, piece length, piece hashes, and files after worker completion.
+- The piece endpoint still reports media-level availability only; browser/worker per-piece ownership maps are not implemented.
+- All coordinator state is in memory and is lost on restart even when downloaded files remain in the cache directory.
+
 ### 5.2 Shadow Peer Workers
 
 SRD-FR-011: Each shadow peer worker shall run an isolated torrent session with a unique peer ID.
@@ -112,6 +124,12 @@ SRD-FR-021: Browsers shall store verified pieces in OPFS or IndexedDB.
 
 SRD-FR-022: Browsers shall score or ban peers that provide invalid, malformed, or abusive data.
 
+Current MVP mapping:
+
+- `src/overlay/turn.rs` can mint and verify short-lived coturn REST-style credentials, but no HTTP endpoint issues them to authenticated browsers.
+- `src/overlay/protocol.rs`, `src/overlay/verify.rs`, and `src/overlay/score.rs` implement the transport-agnostic protocol validation, hash verification, and scoring logic.
+- No browser WebRTC, relay-only ICE configuration, DataChannel transport, signaling flow, OPFS/IndexedDB store, or browser-side scheduler is wired yet.
+
 ### 5.4 Piece Protocol
 
 SRD-FR-023: The browser overlay protocol shall support at least these messages: `bitfield`, `have`, `want`, `request`, `block`, and `cancel`.
@@ -123,6 +141,12 @@ SRD-FR-025: A browser shall not mark a piece complete until its full piece hash 
 SRD-FR-026: The protocol shall bound block size and in-flight requests per peer.
 
 SRD-FR-027: The protocol shall reject data for unknown jobs, unknown pieces, invalid offsets, oversized blocks, or completed canceled requests.
+
+Current MVP mapping:
+
+- The pure overlay protocol supports `bitfield`, `have`, `want`, `request`, `block`, `cancel`, and `error`.
+- Validation rejects wrong jobs, unknown pieces, mismatched bitfields, out-of-bounds blocks, and oversized blocks.
+- In-flight request accounting and rejection of completed canceled requests remain integration work for the browser peer manager/coordinator.
 
 ### 5.5 Playback
 
@@ -138,7 +162,7 @@ Current MVP mapping:
 
 - `index.html` uses a standard `video` element.
 - `src/bridge/mod.rs` serves media with HTTP byte-range support.
-- Remux, transcode, MSE, and browser piece-backed playback are not yet implemented.
+- Remux, transcode, MSE, codec/container probing, and browser piece-backed playback are not yet implemented.
 
 ### 5.6 Cleanup And Retention
 
@@ -148,6 +172,13 @@ SRD-FR-033: Cache directories shall be encrypted or ephemeral in deployments tha
 
 SRD-FR-034: The system shall support cancellation that stops workers, closes signaling sessions, and removes temporary data.
 
+Current MVP mapping:
+
+- Jobs have configurable TTL seconds and active jobs can be marked expired by a background reaper.
+- Cancel sets a worker cancel flag and prevents late worker success from marking media ready.
+- Cancellation does not remove cache data, close signaling sessions, or clean up browser state because those runtime systems do not exist yet.
+- Cache encryption/ephemeral deployment support is not implemented.
+
 ### 5.7 Observability
 
 SRD-FR-035: The system shall expose health status for coordinator, TURN reachability, worker capacity, and egress profile status.
@@ -155,6 +186,12 @@ SRD-FR-035: The system shall expose health status for coordinator, TURN reachabi
 SRD-FR-036: The system shall emit structured job events without leaking raw client IPs, full ICE candidates, credentials, or unsanitized magnets.
 
 SRD-FR-037: Operators shall be able to inspect job state, worker state, and failure reasons.
+
+Current MVP mapping:
+
+- `/health` is static and reports only `{ ok: true, transport: "tor-socks" }`.
+- Job snapshots expose state, basic failure text, dropped-source counts, and a small in-memory log.
+- There is no structured event stream, metrics backend, TURN health, worker capacity status, egress profile status, or sensitive-field scrubber for production logs.
 
 ## 6. Non-Functional Requirements
 
@@ -201,6 +238,7 @@ Notes:
 
 M1 - Server HTTP range MVP:
 
+- Implemented in the local bridge. Hardened egress guarantees require the netns live harness.
 - A local job can accept a sanitized magnet.
 - UDP trackers are stripped or rejected when no compatible source remains.
 - The server downloads selected video files through the configured proxy path.
@@ -208,32 +246,38 @@ M1 - Server HTTP range MVP:
 
 M2 - Coordinator baseline:
 
-- Authenticated job creation and status APIs exist.
-- Torrent metadata and piece maps are persisted.
-- Shadow peer worker lifecycle is managed by the coordinator.
+- Mostly complete for the local bridge baseline.
+- Authenticated job creation/status/cancel APIs exist when `BRIDGE_AUTH_TOKEN` is configured.
+- Torrent metadata can be exposed after acquisition, but job state and metadata are not persisted across server restart.
+- Per-piece ownership maps are not durable and remain limited to media-level availability.
+- Shadow peer worker lifecycle is local in-process; fleet scheduling and worker heartbeats are deferred to M5.
 
 M3 - Browser verified cache:
 
-- Browser stores verified pieces in OPFS or IndexedDB.
-- Piece hash verification is performed client-side.
-- Playback can use verified cached data where supported.
+- Not implemented in the browser.
+- Pure Rust piece assembly/hash verification exists in `src/overlay/verify.rs` for reuse by a future wasm client.
+- Browser OPFS/IndexedDB storage and playback from verified cached data are not implemented.
 
 M4 - Private browser swarm:
 
-- TURN-only WebRTC signaling works between authenticated browsers.
-- Browser peers exchange `bitfield`, `have`, `want`, `request`, `block`, and `cancel`.
-- Invalid piece data is rejected and sender scoring is enforced.
+- Pure protocol, TURN credential, and scoring logic exists in `src/overlay/`.
+- TURN-only WebRTC signaling does not exist.
+- Browser peers do not yet exchange pieces over DataChannels.
+- Invalid piece rejection/scoring is not wired into a runtime peer manager.
 
 M5 - Shadow peer scaling:
 
-- Practical mode supports multiple workers per torrent/job.
-- Advanced per-browser shadow peer mode is feature-gated and capacity limited.
+- Not implemented.
+- Practical mode does not support multiple workers per torrent/job.
+- Advanced per-browser shadow peer mode is not feature-gated or scheduled.
 
 M6 - Hardened egress:
 
-- Worker isolation supports network namespaces, VMs, or Whonix-based routing.
-- Kill switch tests demonstrate fail-closed behavior.
-- Logs and metrics remain scrubbed of sensitive network identifiers.
+- Partial test harness only.
+- Network namespace Tor isolation scripts exist under `tests/live/`, but the bridge does not provide integrated network namespace, VM, or Whonix worker profiles.
+- Kill switch behavior is not part of the runtime worker allocation path.
+- Cache encryption at rest is not implemented.
+- Production log/metric scrubbing is not implemented.
 
 ## 9. Architecture Traceability
 

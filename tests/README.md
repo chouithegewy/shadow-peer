@@ -28,18 +28,20 @@ bash tests/live/tor_smoke_test.sh          # BRIDGE_PORT, TIMEOUT_SECS, ARTI_BIN
 
 `tests/live/netns_tor.sh` runs the bridge (or the smoke test) inside a network
 namespace whose only egress is Tor, turning Layer-3's happy-path covertness into
-an enforced no-leak guarantee. Needs root + Arti + live Tor (a Tor host, e.g.
-chilos.dev). Offline contract check (no root): `bash tests/live/netns_tor_offline_test.sh`.
+an enforced no-leak guarantee. Needs root + a Tor backend + live Tor reachability
+(a Tor host, e.g. chilos.dev). Offline contract check (no root):
+`bash tests/live/netns_tor_offline_test.sh`.
 
-    sudo tests/live/netns_tor.sh up          # routeless netns + host Arti (SOCKS+DNS)
+    sudo tests/live/netns_tor.sh up          # routeless netns + host Tor backend (SOCKS+DNS)
     sudo tests/live/netns_tor.sh status      # asserts: no default route; direct TCP+DNS
                                              # blocked; SOCKS reachable; egress IsTor=true
     sudo tests/live/netns_tor.sh exec -- \
          env BRIDGE_SKIP_ARTI_START=1 tests/live/tor_smoke_test.sh
     sudo tests/live/netns_tor.sh down
 
-If your Arti build lacks a DNS proxy (`proxy.dns_listen`), set `SP_DNS_PORT` at a
-`tor` `DNSPort` or a `dns2socks` forwarder instead (see the implementation plan).
+The default backend is Arti. On Debian-style hosts without Arti, install `tor` and run
+with `SP_TOR_BACKEND=tor`; the harness will expose the same SOCKS and DNS ports on the
+host veth.
 
 ## Content
 

@@ -46,15 +46,21 @@ Current code is an M1-style local bridge under the `shadowpeer` crate:
 - [src/bridge/config.rs](../src/bridge/config.rs): bridge config and safety validation.
 - [src/bridge/proxy.rs](../src/bridge/proxy.rs): Arti SOCKS startup and reachability checks.
 - [src/bridge/magnet.rs](../src/bridge/magnet.rs): required `xt` validation plus Tor-compatible source sanitization.
-- [src/bridge/job.rs](../src/bridge/job.rs): in-memory job state and worker dispatch.
+- [src/bridge/auth.rs](../src/bridge/auth.rs): optional shared-secret bearer-token helper logic for the local bridge.
+- [src/bridge/ratelimit.rs](../src/bridge/ratelimit.rs): per-IP sliding-window limiter for job creation.
+- [src/bridge/job.rs](../src/bridge/job.rs): in-memory job state, cancellation, TTL expiry, sanitized/acquired metadata views, media-level piece availability, and worker dispatch.
 - [src/bridge/worker.rs](../src/bridge/worker.rs): `ShadowPeerWorker` boundary and current `rqbit` worker implementation.
-- [src/bridge/torrent.rs](../src/bridge/torrent.rs): `librqbit` download path with DHT/UPnP disabled.
-- [src/bridge/http.rs](../src/bridge/http.rs): Axum/Tokio HTTP API and media routing.
+- [src/bridge/torrent.rs](../src/bridge/torrent.rs): `librqbit` download path with DHT/UPnP disabled plus webseed verification helpers.
+- [src/bridge/http.rs](../src/bridge/http.rs): Axum/Tokio HTTP API, optional auth middleware, rate-limit hook, and media routing.
 - [src/bridge/media.rs](../src/bridge/media.rs): streamed HTTP range media responses.
 - [index.html](../index.html): browser player UI for creating a job, polling status, and playing `/media/<job-id>`.
-- [src/lib.rs](../src/lib.rs): wasm endpoint race demo plus non-wasm bridge module export.
+- [src/overlay/](../src/overlay): pure overlay core for bitfields, binary piece protocol, piece verification, sender scoring, job state transitions, and TURN credential mint/verify.
+- [src/lib.rs](../src/lib.rs): wasm endpoint race demo, non-wasm bridge export, and overlay module export.
 
-This implementation is useful as the first playback and proxying slice. It is not yet the full ShadowPeer coordinator, worker fleet, TURN signaling service, or browser private swarm.
+This implementation is useful as the first playback/proxying slice, most of the local
+coordinator baseline, and the transport-agnostic overlay core. It is not yet a durable
+coordinator, worker fleet, TURN signaling service, deployed TURN relay, browser private
+swarm, browser verified cache, or production media pipeline.
 
 ## 4. Component Design
 
@@ -176,7 +182,9 @@ State notes:
 - `canceled`: user or operator stopped the job.
 - `expired`: TTL cleanup has started or completed.
 
-Current MVP states are `queued`, `downloading`, `ready`, and `failed`.
+Current bridge states are `queued`, `acquiring_metadata`, `downloading`, `ready`,
+`failed`, `canceled`, and `expired`. The pure overlay state machine also models
+`created`, but the bridge does not persist or expose a `created` state before queueing.
 
 ## 6. API Surface Draft
 
@@ -195,7 +203,16 @@ HTTP API:
 | `POST` | `/api/jobs/{job_id}/signal` | Submit WebRTC offer/answer/candidate |
 | `GET` | `/media/{job_id}` | HTTP range playback for selected media |
 
-Current MVP implements `GET /`, `GET /health`, `POST /api/jobs`, `GET /api/jobs`, `GET /api/jobs/{job_id}`, and `GET /media/{job_id}`.
+Current MVP implements `GET /`, `GET /health`, `POST /api/auth`, `POST /api/jobs`,
+`GET /api/jobs`, `GET /api/jobs/{job_id}`, `DELETE /api/jobs/{job_id}`,
+`GET /api/jobs/{job_id}/metadata`, `GET /api/jobs/{job_id}/pieces`, and
+`GET /media/{job_id}`. `POST /api/jobs` returns `201 Created` on accepted jobs.
+The metadata endpoint exposes sanitized source metadata and can expose acquired torrent
+name, piece length, piece hashes, and files after worker completion. The pieces endpoint
+reports media-level worker availability until per-piece ownership maps are wired into the
+coordinator store. `POST /api/auth` is a local bridge helper for shared-secret token minting.
+The draft `POST /api/jobs/{job_id}/pieces/have` and `POST /api/jobs/{job_id}/signal`
+endpoints are not implemented.
 
 ## 7. Data Model Draft
 
@@ -263,14 +280,16 @@ Transport:
 
 Message envelope:
 
-```json
-{
-  "type": "request",
-  "jobId": "job_123",
-  "messageId": "msg_456",
-  "payload": {}
-}
+The current pure implementation uses a compact binary envelope instead of the earlier JSON
+sketch. This resolves the binary-versus-JSON open decision for the wire core while leaving
+browser API ergonomics open. The envelope is:
+
+```text
+str job_id | str message_id | u8 message_type | type-specific payload
 ```
+
+Strings are `u16` length-prefixed UTF-8. Integers are big-endian. `block` payloads carry
+raw bytes, avoiding base64 overhead.
 
 Messages:
 
@@ -290,6 +309,14 @@ Verification rules:
 - A piece is marked `have` only after its hash matches trusted torrent metadata.
 - Invalid pieces reduce sender score and may trigger a ban.
 - Oversized, unsolicited, unknown, or out-of-range blocks are dropped.
+
+Current implementation status:
+
+- `src/overlay/protocol.rs` defines the message model, binary codec, and per-job policy validation.
+- `src/overlay/verify.rs` assembles blocks and verifies complete pieces against trusted SHA-1 hashes.
+- `src/overlay/score.rs` tracks peer score and ban windows.
+- Runtime WebRTC transport, signaling, in-flight request tracking, completed-cancel rejection,
+  browser storage, and coordinator piece ownership wiring are not implemented.
 
 ## 9. Worker Control Protocol
 
@@ -320,6 +347,14 @@ Transport options:
 - HTTP or gRPC over a private network for worker fleets.
 - Queue-backed command channel if worker provisioning becomes asynchronous.
 
+Current implementation status:
+
+- The bridge has only a local in-process trait, `ShadowPeerWorker::run`.
+- `start_job` is represented by spawning a local worker thread.
+- `cancel_job` is represented by setting a cancellation flag.
+- `pause_job`, `resume_job`, `set_priority`, `cleanup_job`, heartbeat, progress events, worker IDs,
+  and fleet transport are not implemented.
+
 ## 10. Storage Design
 
 Development:
@@ -341,6 +376,14 @@ Browser:
 - IndexedDB fallback for metadata and smaller data.
 - Quota handling must degrade gracefully.
 
+Current implementation status:
+
+- The bridge creates a dedicated cache directory per job and writes the sanitized source magnet.
+- Job state, logs, metadata summaries, acquired torrent metadata, and piece availability are in memory only.
+- TTL expiry can remove active job cache directories, but cancellation does not remove cache data.
+- No durable database, OPFS/IndexedDB store, quota handling, cache encryption, or ephemeral
+  deployment cache policy is implemented.
+
 ## 11. Security Design
 
 Controls:
@@ -354,6 +397,16 @@ Controls:
 - Sanitized logs for magnets, ICE candidates, TURN credentials, and client network identifiers.
 - Cache TTL cleanup and optional encryption.
 - Rate limits on job creation, signaling, media reads, and piece messages.
+
+Current implementation status:
+
+- Browser code contains no BitTorrent tracker, DHT, peer, WebRTC, or STUN client.
+- Optional bridge auth and per-IP job creation limits exist, but richer user/session policy
+  and endpoint-scoped rate limiting are not implemented.
+- TURN credential mint/verify logic exists in `src/overlay/turn.rs`, but no credential endpoint
+  or deployed relay is integrated.
+- Logs are in-memory job strings and do not include ICE candidates because signaling is absent;
+  production structured logging and scrubbers are not implemented.
 
 Failure behavior:
 
@@ -393,11 +446,20 @@ Phase 1 - Local bridge hardening:
 - Add tests for range serving, magnet validation, and config safety.
 - Consider replacing the hand-rolled HTTP server before remote deployment.
 
+Current status: mostly implemented for the local bridge. Axum replaced the hand-rolled HTTP path,
+sanitization/range/config tests exist, and the remaining hardening items are documented in
+`docs/shadowpeer_todo.md`.
+
 Phase 2 - Coordinator extraction:
 
 - Split job state, API routing, torrent control, and media serving into explicit modules.
 - Add durable job and metadata storage.
 - Add auth and rate limits.
+
+Current status: mostly complete for the local bridge baseline. Modules are split, token auth and
+rate-limit helpers exist, job/status/cancel APIs are present, and acquired torrent metadata can be
+returned. Remaining M2 work is durable job/metadata/piece state so active coordinator state survives
+restart. Worker fleet scheduling and heartbeats are deferred to M5.
 
 Phase 3 - Worker adapter:
 
@@ -406,11 +468,18 @@ Phase 3 - Worker adapter:
 - Add worker heartbeat and progress events.
 - Add egress policy checks.
 
+Current status: partial. The trait boundary exists around `librqbit`; alternate adapters,
+heartbeats, progress events, worker fleet IDs, and egress policy checks are not implemented.
+
 Phase 4 - Browser verified cache:
 
 - Add torrent metadata endpoint.
 - Implement browser piece store.
 - Verify pieces in browser before marking availability.
+
+Current status: not started in the browser. The bridge can expose acquired torrent metadata and
+the pure Rust overlay can verify pieces, but there are no wasm bindings, OPFS/IndexedDB storage,
+or MSE playback from local verified pieces.
 
 Phase 5 - Private swarm:
 
@@ -419,16 +488,27 @@ Phase 5 - Private swarm:
 - Implement DataChannel protocol and peer scoring.
 - Connect piece availability maps to browser scheduling.
 
+Current status: pure core only. TURN credential minting, protocol validation, and peer scoring
+exist in `src/overlay/`; HTTP credential issuance, WebRTC signaling, DataChannels, and scheduler
+wiring are not implemented.
+
 Phase 6 - Media pipeline:
 
 - Add HLS or MSE playback from verified pieces.
 - Add remux/transcode pipeline for unsupported media.
 
+Current status: not implemented beyond HTTP range playback and extension-based media selection.
+
 Phase 7 - Hardened deployment:
 
 - Add network namespace, VM, or Whonix worker profile.
 - Add kill switch validation tests.
+- Add cache encryption at rest for sensitive deployments.
 - Add production observability and cleanup automation.
+
+Current status: partial test harness only. Network namespace Tor scripts exist under `tests/live/`,
+but hardened worker profiles, runtime kill-switch enforcement, observability, and cleanup automation
+are not integrated into the bridge. Cache encryption at rest is not implemented.
 
 ## 14. Test Strategy
 
@@ -456,6 +536,14 @@ Security tests:
 - Worker fails closed when egress route is unavailable.
 - Logs exclude raw ICE candidates, TURN credentials, and unsanitized magnets.
 
+Current verification note:
+
+- `cargo test --lib --all-features`, `cargo test --test free_torrents_sanitize --all-features`,
+  and `cargo test --bin bridge --all-features` pass.
+- `cargo test --all-features` passes when a local SOCKS listener is available on the address
+  expected by the M2 e2e test. A clean invocation without that listener currently fails at bridge
+  startup; the e2e harness should start its own stub listener or be marked environment-gated.
+
 ## 15. Design Risks
 
 - TURN-only relay bandwidth can dominate operating cost.
@@ -469,7 +557,7 @@ Security tests:
 - Coordinator web framework and persistence backend.
 - Worker adapter choice for the first non-MVP implementation.
 - TURN deployment target and credential API.
-- Binary versus JSON encoding for DataChannel piece messages.
+- Browser-facing API ergonomics around the binary DataChannel message codec.
 - OPFS-only versus OPFS with IndexedDB fallback.
 - Default retention and cache encryption policy.
 - Exact policy for shadow-peer-per-browser mode.
