@@ -8,6 +8,9 @@ use wasm_bindgen_futures::JsFuture;
 use web_sys::{Request, RequestInit, RequestMode, window};
 
 #[cfg(target_arch = "wasm32")]
+pub mod wasm;
+
+#[cfg(target_arch = "wasm32")]
 #[wasm_bindgen]
 pub async fn race_endpoints() -> Result<String, JsValue> {
     let endpoints = vec![

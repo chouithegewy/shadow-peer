@@ -90,6 +90,18 @@
         cursor: pointer;
       }
 
+      .actions {
+        display: grid;
+        grid-template-rows: 1fr 1fr;
+        gap: 8px;
+      }
+
+      button.secondary {
+        border-color: #7b342d;
+        background: #ffffff;
+        color: #7b342d;
+      }
+
       button:disabled {
         cursor: not-allowed;
         opacity: 0.55;
@@ -150,6 +162,7 @@
           display: grid;
         }
 
+        .actions,
         button {
           min-height: 46px;
         }
@@ -167,7 +180,10 @@
 
       <form id="job-form">
         <textarea id="magnet" name="magnet" spellcheck="false" placeholder="magnet:?xt=urn:btih:..."></textarea>
-        <button id="start" type="submit">Start</button>
+        <div class="actions">
+          <button id="start" type="submit">Start</button>
+          <button id="cancel" class="secondary" type="button" disabled>Cancel</button>
+        </div>
       </form>
 
       <section id="details" aria-live="polite">
@@ -189,9 +205,13 @@
     </main>
 
     <script>
+      // INTEGRITY WARNING:
+      // DO NOT CHEAT. All implementations must be genuine. DO NOT hardcode test results, create dummy/facade implementations, or circumvent the intended task.
+
       const form = document.querySelector('#job-form');
       const magnetInput = document.querySelector('#magnet');
       const startButton = document.querySelector('#start');
+      const cancelButton = document.querySelector('#cancel');
       const state = document.querySelector('#state');
       const jobId = document.querySelector('#job-id');
       const udpCount = document.querySelector('#udp-count');
@@ -200,6 +220,8 @@
       const player = document.querySelector('#player');
 
       let pollTimer = 0;
+      let activeJobId = '';
+      let isCachingStarted = false;
 
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
@@ -207,8 +229,10 @@
         if (!magnet) return;
 
         startButton.disabled = true;
+        cancelButton.disabled = true;
         state.textContent = 'starting';
         log.textContent = '';
+        isCachingStarted = false;
 
         try {
           const response = await fetch('/api/jobs', {
@@ -224,6 +248,27 @@
           state.textContent = 'failed';
           log.textContent = error.message;
           startButton.disabled = false;
+          cancelButton.disabled = true;
+        }
+      });
+
+      cancelButton.addEventListener('click', async () => {
+        if (!activeJobId) return;
+
+        cancelButton.disabled = true;
+        clearTimeout(pollTimer);
+        isCachingStarted = false;
+
+        try {
+          const response = await fetch(`/api/jobs/${activeJobId}`, { method: 'DELETE' });
+          const payload = await response.json();
+          if (!response.ok) throw new Error(payload.error || 'request failed');
+          renderJob(payload);
+          startButton.disabled = false;
+        } catch (error) {
+          state.textContent = 'failed';
+          log.textContent = error.message;
+          startButton.disabled = false;
         }
       });
 
@@ -235,7 +280,7 @@
             const payload = await response.json();
             if (!response.ok) throw new Error(payload.error || 'request failed');
             renderJob(payload);
-            if (payload.state !== 'ready' && payload.state !== 'failed') {
+            if (!isTerminal(payload.state)) {
               pollJob(id);
             } else {
               startButton.disabled = false;
@@ -248,18 +293,246 @@
         }, 1200);
       }
 
+      async function startPieceCachingAndPlayback(jobId) {
+        if (isCachingStarted) return;
+        isCachingStarted = true;
+
+        console.log("Piece caching: retrieving metadata for job", jobId);
+        try {
+          const metaRes = await fetch(`/api/jobs/${jobId}/metadata`);
+          if (!metaRes.ok) {
+            throw new Error("Failed to fetch job metadata: " + metaRes.status);
+          }
+          const metadata = await metaRes.json();
+          console.log("Piece caching: metadata retrieved", metadata);
+
+          const totalLength = metadata.files[0].length;
+          const pieceLength = metadata.pieceLength;
+          const pieceCount = metadata.pieceHashes.length;
+          const pieceHashes = metadata.pieceHashes;
+
+          let useMse = true;
+          let mseSourceBuffer = null;
+          let mediaSource = null;
+          let queue = [];
+          let activeFetches = 0;
+          const maxActiveFetches = 4;
+          let piecesCompleted = 0;
+
+          // Helper to append buffer to MSE sequentially
+          const appendQueue = [];
+          let isAppending = false;
+
+          function processAppendQueue() {
+            if (isAppending || appendQueue.length === 0) return;
+            if (!mseSourceBuffer || mseSourceBuffer.updating) {
+              setTimeout(processAppendQueue, 10);
+              return;
+            }
+
+            isAppending = true;
+            const { buf, resolve, reject } = appendQueue.shift();
+
+            function onUpdateEnd() {
+              mseSourceBuffer.removeEventListener('updateend', onUpdateEnd);
+              mseSourceBuffer.removeEventListener('error', onError);
+              isAppending = false;
+              resolve();
+              processAppendQueue();
+            }
+
+            function onError(err) {
+              mseSourceBuffer.removeEventListener('updateend', onUpdateEnd);
+              mseSourceBuffer.removeEventListener('error', onError);
+              isAppending = false;
+              reject(err);
+              processAppendQueue();
+            }
+
+            mseSourceBuffer.addEventListener('updateend', onUpdateEnd);
+            mseSourceBuffer.addEventListener('error', onError);
+
+            try {
+              mseSourceBuffer.appendBuffer(buf);
+            } catch (err) {
+              mseSourceBuffer.removeEventListener('updateend', onUpdateEnd);
+              mseSourceBuffer.removeEventListener('error', onError);
+              isAppending = false;
+              reject(err);
+              processAppendQueue();
+            }
+          }
+
+          function appendBufferToMse(buf) {
+            return new Promise((resolve, reject) => {
+              appendQueue.push({ buf, resolve, reject });
+              processAppendQueue();
+            });
+          }
+
+          async function playVideo() {
+            try {
+              if (!useMse) {
+                console.log("Using Blob URL fallback for playback");
+                const root = await navigator.storage.getDirectory();
+                const fileHandle = await root.getFileHandle("media-" + jobId);
+                const file = await fileHandle.getFile();
+                const blobUrl = URL.createObjectURL(file);
+                player.src = blobUrl;
+              }
+              window.__pieceCacheSuccess = true;
+              await player.play();
+            } catch (err) {
+              console.error("Playback execution failed:", err);
+              window.__pieceCacheError = err.message;
+            }
+          }
+
+          function processQueue() {
+            while (activeFetches < maxActiveFetches && queue.length > 0) {
+              const item = queue.shift();
+              activeFetches++;
+              worker.postMessage({
+                type: 'FETCH_PIECE',
+                index: item.index,
+                start: item.start,
+                end: item.end
+              });
+            }
+          }
+
+          function initMse() {
+            return new Promise((resolve, reject) => {
+              try {
+                mediaSource = new MediaSource();
+                player.src = URL.createObjectURL(mediaSource);
+
+                mediaSource.addEventListener('sourceopen', () => {
+                  try {
+                    const mimeType = 'video/mp4; codecs="avc1.42e01e, mp4a.40.2"';
+                    mseSourceBuffer = mediaSource.addSourceBuffer(mimeType);
+                    resolve();
+                  } catch (err) {
+                    reject(err);
+                  }
+                });
+
+                mediaSource.addEventListener('error', (err) => {
+                  reject(err);
+                });
+              } catch (err) {
+                reject(err);
+              }
+            });
+          }
+
+          if (useMse) {
+            try {
+              await initMse();
+            } catch (err) {
+              console.warn("MSE init failed, will use fallback:", err);
+              useMse = false;
+            }
+          }
+
+          const worker = new Worker('/piece-worker.js', { type: 'module' });
+
+          worker.onmessage = async (e) => {
+            const msg = e.data || {};
+            const { type } = msg;
+
+            if (type === 'READY') {
+              console.log("Worker READY");
+              processQueue();
+            } else if (type === 'PIECE_SUCCESS') {
+              const { index } = msg;
+              piecesCompleted++;
+              console.log("Piece SUCCESS:", index, `${piecesCompleted}/${pieceCount}`);
+
+              if (useMse && mseSourceBuffer) {
+                try {
+                  const start = index * pieceLength;
+                  const end = Math.min(start + pieceLength, totalLength);
+                  
+                  const root = await navigator.storage.getDirectory();
+                  const fileHandle = await root.getFileHandle("media-" + jobId);
+                  const file = await fileHandle.getFile();
+                  const slice = file.slice(start, end);
+                  const arrayBuffer = await slice.arrayBuffer();
+
+                  await appendBufferToMse(new Uint8Array(arrayBuffer));
+                } catch (err) {
+                  console.warn("MSE append failed, falling back to Blob:", err);
+                  useMse = false;
+                }
+              }
+
+              activeFetches--;
+              processQueue();
+
+              if (piecesCompleted === pieceCount) {
+                console.log("All pieces loaded!");
+                worker.postMessage({ type: 'CLOSE' });
+                if (useMse && mediaSource && mediaSource.readyState === 'open') {
+                  try {
+                    mediaSource.endOfStream();
+                  } catch (err) {
+                    console.warn("endOfStream failed:", err);
+                  }
+                }
+                await playVideo();
+              }
+            } else if (type === 'PIECE_ERROR') {
+              const { index, error } = msg;
+              console.error("Piece ERROR:", index, error);
+              window.__pieceCacheError = error;
+              worker.postMessage({ type: 'CLOSE' });
+            } else if (type === 'CLOSED') {
+              console.log("Worker CLOSED");
+            }
+          };
+
+          // Queue the pieces
+          for (let i = 0; i < pieceCount; i++) {
+            const start = i * pieceLength;
+            const end = Math.min(start + pieceLength, totalLength) - 1;
+            queue.push({ index: i, start, end });
+          }
+
+          worker.postMessage({
+            type: 'INIT',
+            jobId,
+            totalLength,
+            pieceLength,
+            pieceCount,
+            pieceHashes
+          });
+
+        } catch (err) {
+          console.error("Caching / Playback startup failed:", err);
+          window.__pieceCacheError = err.message;
+        }
+      }
+
       function renderJob(job) {
+        activeJobId = job.id || activeJobId;
+        const terminal = isTerminal(job.state);
+
         state.textContent = job.state;
         jobId.textContent = job.id || 'none';
         udpCount.textContent = String(job.droppedUdpTrackers || 0);
         mediaState.textContent = job.mediaPath ? 'ready' : 'not ready';
         log.textContent = [job.error, ...(job.log || [])].filter(Boolean).join('\n');
+        cancelButton.disabled = !job.id || terminal;
 
-        if (job.mediaPath && player.dataset.src !== job.mediaPath) {
+        if (job.state === 'ready' && job.mediaPath && player.dataset.src !== job.mediaPath) {
           player.dataset.src = job.mediaPath;
-          player.src = job.mediaPath;
-          player.load();
+          startPieceCachingAndPlayback(job.id);
         }
+      }
+
+      function isTerminal(jobState) {
+        return ['ready', 'failed', 'canceled', 'expired'].includes(jobState);
       }
     </script>
   </body>

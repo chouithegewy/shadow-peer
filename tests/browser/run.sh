@@ -26,6 +26,7 @@ done
 
 bridge_port=8793
 cdp_port=9333
+socks_port=19050
 bridge_url="http://127.0.0.1:$bridge_port"
 
 # Sintel (public domain, WebTorrent free list) — accepted by the sanitizer via https webseed.
@@ -54,13 +55,32 @@ echo "== building bridge =="
 cargo build --offline --quiet --manifest-path "$root/Cargo.toml" --bin bridge --features bridge-bin \
   || { echo "FAIL: build"; exit 1; }
 
-echo "== stub SOCKS on 127.0.0.1:9050 =="
-python3 "$here/stub_socks.py" & stub=$!
-wait_port 127.0.0.1 9050 || { echo "FAIL: stub SOCKS did not come up"; exit 1; }
+echo "== generating mock video =="
+python3 "$here/generate_mock.py"
+
+echo "== stub SOCKS on 127.0.0.1:$socks_port =="
+python3 "$here/stub_socks.py" 127.0.0.1 "$socks_port" >"$work/stub_socks.log" 2>&1 & stub=$!
+sleep 0.1
+if ! kill -0 "$stub" 2>/dev/null; then
+  if grep -q "Operation not permitted" "$work/stub_socks.log" 2>/dev/null; then
+    echo "SKIP: loopback socket creation is not permitted in this environment"
+    sed -n '1,20p' "$work/stub_socks.log"
+    exit 2
+  fi
+  echo "FAIL: stub SOCKS exited"; sed -n '1,20p' "$work/stub_socks.log"; exit 1
+fi
+if ! wait_port 127.0.0.1 "$socks_port"; then
+  if grep -q "Operation not permitted" "$work/stub_socks.log" 2>/dev/null; then
+    echo "SKIP: loopback socket creation is not permitted in this environment"
+    sed -n '1,20p' "$work/stub_socks.log"
+    exit 2
+  fi
+  echo "FAIL: stub SOCKS did not come up"; sed -n '1,20p' "$work/stub_socks.log"; exit 1
+fi
 
 echo "== bridge on $bridge_url =="
 BRIDGE_BIND="127.0.0.1:$bridge_port" BRIDGE_SKIP_ARTI_START=1 BRIDGE_JOB_TIMEOUT_SECS=5 \
-  BRIDGE_CACHE_DIR="$work/cache" ARTI_SOCKS_ADDR=127.0.0.1:9050 \
+  BRIDGE_CACHE_DIR="$work/cache" ARTI_SOCKS_ADDR="127.0.0.1:$socks_port" \
   "$root/target/debug/bridge" >"$work/bridge.log" 2>&1 & srv=$!
 wait_http "$bridge_url/health" || { echo "FAIL: bridge did not come up"; sed -n '1,20p' "$work/bridge.log"; exit 1; }
 
@@ -72,6 +92,16 @@ wait_http "http://127.0.0.1:$cdp_port/json/version" || { echo "FAIL: chrome devt
 
 echo "== driving page & capturing browser network =="
 node "$here/network_isolation.mjs" "$bridge_url" "$cdp_port" "$magnet"
+status=$?
+if [ $status -ne 0 ]; then
+  echo "FAIL: network_isolation.mjs failed with status $status"
+  echo "== server-side bridge log (for context) =="
+  sed -n '1,15p' "$work/bridge.log" 2>/dev/null
+  exit $status
+fi
+
+echo "== running browser piece cache and mock playback test =="
+node "$here/piece_cache.mjs" "$bridge_url" "$cdp_port" "$magnet"
 status=$?
 
 echo "== server-side bridge log (for context) =="

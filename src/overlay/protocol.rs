@@ -478,6 +478,22 @@ mod tests {
         assert_eq!(err, DecodeError::TrailingBytes);
     }
 
+    #[test]
+    fn decode_rejects_bad_utf8_string() {
+        // Job id length 1, then an invalid one-byte UTF-8 sequence.
+        let err = Envelope::decode(&[0, 1, 0xFF]).unwrap_err();
+        assert_eq!(err, DecodeError::BadUtf8);
+    }
+
+    #[test]
+    fn decode_rejects_bitfield_with_set_spare_bits() {
+        // Empty job id, empty message id, bitfield tag, 10 pieces, then the two
+        // bitfield bytes. For 10 pieces, the low six bits of byte 2 are spare.
+        let bytes = [0, 0, 0, 0, TAG_BITFIELD, 0, 0, 0, 10, 0xC0, 0x01];
+        let err = Envelope::decode(&bytes).unwrap_err();
+        assert_eq!(err, DecodeError::BadBitfield(BitfieldError::SpareBitsSet));
+    }
+
     // ---- validation ----
 
     #[test]
@@ -567,6 +583,38 @@ mod tests {
                 piece: 0,
                 offset: 8,
                 length: 8,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_zero_length_request() {
+        assert_eq!(
+            policy().validate(&env(OverlayMessage::Request {
+                piece: 0,
+                offset: 0,
+                length: 0,
+            })),
+            Err(ProtocolError::BlockOutOfBounds {
+                piece: 0,
+                offset: 0,
+                length: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_cancel_past_piece_end() {
+        assert_eq!(
+            policy().validate(&env(OverlayMessage::Cancel {
+                piece: 2,
+                offset: 4,
+                length: 2,
+            })),
+            Err(ProtocolError::BlockOutOfBounds {
+                piece: 2,
+                offset: 4,
+                length: 2,
             })
         );
     }

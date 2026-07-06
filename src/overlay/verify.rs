@@ -235,6 +235,20 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_blocks_fill_only_new_positions() {
+        let mut assembler = PieceAssembler::new(4);
+        assert_eq!(
+            assembler.add_block(0, b"WXY"),
+            BlockOutcome::Accepted { complete: false }
+        );
+        assert_eq!(
+            assembler.add_block(2, b"YZ"),
+            BlockOutcome::Accepted { complete: true }
+        );
+        assert_eq!(assembler.into_bytes(), Some(b"WXYZ".to_vec()));
+    }
+
+    #[test]
     fn assemble_then_verify_accepts_good_piece() {
         let mut assembler = PieceAssembler::new(4);
         assembler.add_block(0, b"WX");

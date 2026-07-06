@@ -1,11 +1,10 @@
 //! Job lifecycle state machine (SDD §5, SRD-FR-003).
 //!
 //! A job moves `created → queued → acquiring_metadata → downloading → ready`, and may
-//! divert to a terminal state: `canceled` (before it is ready), `failed` (only while a
-//! worker is actively acquiring), or `expired` (TTL cleanup, from any live state past
+//! divert to a terminal state: `canceled` (before it is ready), `failed` (scheduler,
+//! egress, or worker failure), or `expired` (TTL cleanup, from any live state past
 //! `created`). Encoding the legal transitions in one place lets the coordinator reject
-//! impossible moves instead of silently corrupting job state. This is transport- and
-//! storage-agnostic; the bridge's existing four-state manager is a subset of this.
+//! impossible moves instead of silently corrupting job state.
 
 /// A job's lifecycle state.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +60,7 @@ impl JobState {
                 | (Downloading, Ready)
                 | (Created | Queued | AcquiringMetadata | Downloading, Canceled)
                 | (Queued | AcquiringMetadata | Downloading | Ready, Expired)
-                | (AcquiringMetadata | Downloading, Failed)
+                | (Queued | AcquiringMetadata | Downloading, Failed)
         )
     }
 
@@ -137,10 +136,10 @@ mod tests {
     }
 
     #[test]
-    fn fail_allowed_only_while_acquiring() {
+    fn fail_allowed_before_ready() {
+        assert!(Queued.can_transition_to(Failed));
         assert!(AcquiringMetadata.can_transition_to(Failed));
         assert!(Downloading.can_transition_to(Failed));
-        assert!(!Queued.can_transition_to(Failed));
         assert!(!Ready.can_transition_to(Failed));
     }
 
