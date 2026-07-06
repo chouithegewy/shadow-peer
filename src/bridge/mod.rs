@@ -1,9 +1,13 @@
+mod auth;
 mod config;
+mod egress;
 mod http;
 mod job;
 mod magnet;
 mod media;
 mod proxy;
+mod ratelimit;
+mod scheduler;
 mod torrent;
 mod worker;
 

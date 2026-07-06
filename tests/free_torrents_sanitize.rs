@@ -62,6 +62,10 @@ fn sintel_is_accepted_via_https_webseed() {
     let s = accept(SINTEL);
     assert_eq!(s.info_hash, "btih:08ada5a7a6183aae1e09d831df6748d566095a10");
     assert_webtorrent_shape(&s);
+    assert_eq!(
+        s.download_source,
+        "https://webtorrent.io/torrents/sintel.torrent"
+    );
     // Full sanitized-magnet snapshot: only xt, dn, and the two https sources remain.
     assert_eq!(
         s.magnet,
@@ -74,6 +78,10 @@ fn big_buck_bunny_is_accepted_via_https_webseed() {
     let s = accept(BIG_BUCK_BUNNY);
     assert_eq!(s.info_hash, "btih:dd8255ecdc7ca55fb0bbf81323d87062db1f6d1c");
     assert_webtorrent_shape(&s);
+    assert_eq!(
+        s.download_source,
+        "https://webtorrent.io/torrents/big-buck-bunny.torrent"
+    );
 }
 
 /// Edge case: strip the https webseed/source from a real magnet and it must be refused.

@@ -11,11 +11,11 @@
 #
 #   Intended host: a Tor-connected box (e.g. chilos.dev). Needs root.
 #
-# Topology (routeless namespace + host Arti):
+# Topology (routeless namespace + host Tor backend):
 #
 #     host root ns                         namespace  ${SP_NS}
 #   +--------------------------+         +-------------------------------+
-#   |  arti proxy              |         |  socks shim  127.0.0.1:9050   |
+#   |  Arti or tor             |         |  socks shim  127.0.0.1:9050   |
 #   |   SOCKS ${HOST_IP}:9050  | <==veth==>   -> ${HOST_IP}:9050         |
 #   |  (full internet)         |  /30    |  bridge      127.0.0.1:8787   |
 #   +--------------------------+  no      |  (BRIDGE_SKIP_ARTI_START=1)  |
@@ -25,15 +25,17 @@
 #   The veth /30 is the ONLY reachable thing from inside; the host does not
 #   forward or masquerade it, so the namespace cannot reach anything past the
 #   host veth IP. An nftables ruleset narrows that further to just the SOCKS
-#   port. Result: Tor is the sole egress.
+#   port. On hosts with a default-drop input firewall (for example UFW), the
+#   harness adds temporary INPUT accepts for only ${SP_HOST_VETH}, ${NS_IP}, and
+#   the SOCKS/DNS ports, then removes them on down. Result: Tor is the sole egress.
 #
 #   DNS: librqbit resolves target names locally and dials via socks5:// (it
 #   rejects socks5h -- src/bridge/torrent.rs:85), so the namespace runs a stub
-#   on 127.0.0.1:53 forwarding to Arti's DNS port on ${HOST_IP}:9053. Names
+#   on 127.0.0.1:53 forwarding to the Tor backend's DNS port on ${HOST_IP}:9053. Names
 #   resolve over Tor; with no other route, a DNS leak is impossible.
 #
 # Usage:
-#   sudo tests/live/netns_tor.sh up                 # build the namespace + Arti
+#   sudo tests/live/netns_tor.sh up                 # build the namespace + Tor backend
 #   sudo tests/live/netns_tor.sh status             # PROVE isolation (see below)
 #   sudo tests/live/netns_tor.sh exec -- <cmd...>   # run <cmd> inside it
 #   sudo tests/live/netns_tor.sh publish 8787       # expose an in-ns port to host
@@ -51,7 +53,8 @@
 #        env BRIDGE_SKIP_ARTI_START=1 tests/live/tor_smoke_test.sh
 #
 # Env knobs (defaults): SP_NS=sp-tor  HOST_IP=10.77.0.1  NS_IP=10.77.0.2
-#   SP_SOCKS_PORT=9050  SP_DNS_PORT=9053  ARTI_BIN=arti  SP_STATE_DIR=/run/netns-tor/<ns>
+#   SP_SOCKS_PORT=9050  SP_DNS_PORT=9053  SP_TOR_BACKEND=arti
+#   ARTI_BIN=arti  TOR_BIN=tor  SP_STATE_DIR=/run/netns-tor/<ns>
 set -euo pipefail
 
 : "${SP_NS:=sp-tor}"
@@ -62,10 +65,13 @@ set -euo pipefail
 : "${SP_PREFIX:=30}"
 : "${SP_SOCKS_PORT:=9050}"
 : "${SP_DNS_PORT:=9053}"
+: "${SP_TOR_BACKEND:=arti}"
 : "${ARTI_BIN:=arti}"
+: "${TOR_BIN:=tor}"
 : "${SP_STATE_DIR:=/run/netns-tor/${SP_NS}}"
 
 ARTI_HOME="${SP_STATE_DIR}/arti-home"
+TOR_HOME="${SP_STATE_DIR}/tor-home"
 
 die()  { echo "netns_tor: $*" >&2; exit 1; }
 info() { echo "== $*"; }
@@ -115,14 +121,14 @@ cmd_up() {
   need_root up
   need_cmd ip "Install iproute2."
   need_cmd socat "Install socat (SOCKS + HTTP relays)."
-  need_cmd "${ARTI_BIN}" "Install Arti, or set ARTI_BIN to its path."
+  need_tor_backend
   command -v nft >/dev/null 2>&1 || echo "netns_tor: WARN nft not found; isolation will rest on routing alone." >&2
 
   if ns_exists; then
     die "namespace '${SP_NS}' already exists. Run 'down' first (or set SP_NS)."
   fi
 
-  mkdir -p "${SP_STATE_DIR}" "${ARTI_HOME}"
+  mkdir -p "${SP_STATE_DIR}" "${ARTI_HOME}" "${TOR_HOME}"
 
   # Tear down partial state if anything below fails.
   trap 'echo "netns_tor: up failed, rolling back" >&2; cmd_down >/dev/null 2>&1 || true' ERR
@@ -135,6 +141,7 @@ cmd_up() {
   # Host end of the veth.
   ip addr add "${HOST_IP}/${SP_PREFIX}" dev "${SP_HOST_VETH}"
   ip link set "${SP_HOST_VETH}" up
+  add_host_firewall_rules
 
   # Namespace end. NOTE: we deliberately add NO default route, and the host
   # never enables ip_forward / masquerade for this /30. That absence is the
@@ -164,15 +171,9 @@ cmd_up() {
 	EOF
   fi
 
-  # Host Arti: real Tor egress, SOCKS bound to the host end of the veth so the
-  # namespace can reach it. Invocation mirrors src/bridge/proxy.rs.
-  info "starting host Arti SOCKS ${HOST_IP}:${SP_SOCKS_PORT} + DNS ${HOST_IP}:${SP_DNS_PORT}"
-  start_bg arti -- env "HOME=${ARTI_HOME}" \
-    "${ARTI_BIN}" proxy --disable-fs-permission-checks \
-      -o "proxy.socks_listen=\"${HOST_IP}:${SP_SOCKS_PORT}\"" \
-      -o "proxy.dns_listen=\"${HOST_IP}:${SP_DNS_PORT}\""
+  start_tor_backend
   wait_port "${HOST_IP}" "${SP_SOCKS_PORT}" 45 \
-    || die "Arti did not open ${HOST_IP}:${SP_SOCKS_PORT} in time (see ${SP_STATE_DIR}/arti.log)"
+    || die "Tor backend did not open ${HOST_IP}:${SP_SOCKS_PORT} in time (see ${SP_STATE_DIR}/tor-backend.log)"
 
   # In-namespace loopback SOCKS shim: the bridge refuses a non-loopback SOCKS
   # address (config.rs), so re-present the host listener on 127.0.0.1.
@@ -186,7 +187,7 @@ cmd_up() {
 
   # DNS: librqbit resolves target names locally (socks5://, not socks5h --
   # src/bridge/torrent.rs:85), so the namespace needs a resolver. Forward a
-  # 127.0.0.1:53 stub to Arti's DNS port, so names resolve over Tor and cannot
+  # 127.0.0.1:53 stub to the backend DNS port, so names resolve over Tor and cannot
   # leak -- no route to any other resolver exists.
   mkdir -p "/etc/netns/${SP_NS}"
   printf 'nameserver 127.0.0.1\noptions timeout:5 attempts:2\n' >"/etc/netns/${SP_NS}/resolv.conf"
@@ -202,6 +203,74 @@ cmd_up() {
   info "up. namespace '${SP_NS}' ready; Tor SOCKS reachable inside at 127.0.0.1:${SP_SOCKS_PORT}"
   echo "   verify:  sudo $0 status"
   echo "   run:     sudo $0 exec -- env BRIDGE_SKIP_ARTI_START=1 target/debug/bridge"
+}
+
+add_host_firewall_rules() {
+  if ! command -v iptables >/dev/null 2>&1; then
+    echo "netns_tor: WARN iptables not found; host input firewall may block namespace access to Tor." >&2
+    return 0
+  fi
+
+  info "adding temporary host firewall accepts for ${SP_HOST_VETH} -> Tor ports"
+  iptables -I INPUT 1 -i "${SP_HOST_VETH}" -s "${NS_IP}" -d "${HOST_IP}" \
+    -p tcp --dport "${SP_SOCKS_PORT}" -j ACCEPT
+  iptables -I INPUT 1 -i "${SP_HOST_VETH}" -s "${NS_IP}" -d "${HOST_IP}" \
+    -p udp --dport "${SP_DNS_PORT}" -j ACCEPT
+  iptables -I INPUT 1 -i "${SP_HOST_VETH}" -s "${NS_IP}" -d "${HOST_IP}" \
+    -p tcp --dport "${SP_DNS_PORT}" -j ACCEPT
+}
+
+delete_host_firewall_rules() {
+  command -v iptables >/dev/null 2>&1 || return 0
+
+  while iptables -D INPUT -i "${SP_HOST_VETH}" -s "${NS_IP}" -d "${HOST_IP}" \
+    -p tcp --dport "${SP_SOCKS_PORT}" -j ACCEPT 2>/dev/null; do :; done
+  while iptables -D INPUT -i "${SP_HOST_VETH}" -s "${NS_IP}" -d "${HOST_IP}" \
+    -p udp --dport "${SP_DNS_PORT}" -j ACCEPT 2>/dev/null; do :; done
+  while iptables -D INPUT -i "${SP_HOST_VETH}" -s "${NS_IP}" -d "${HOST_IP}" \
+    -p tcp --dport "${SP_DNS_PORT}" -j ACCEPT 2>/dev/null; do :; done
+}
+
+need_tor_backend() {
+  case "${SP_TOR_BACKEND}" in
+    arti) need_cmd "${ARTI_BIN}" "Install Arti, set ARTI_BIN to its path, or set SP_TOR_BACKEND=tor." ;;
+    tor)  need_cmd "${TOR_BIN}" "Install tor, or set TOR_BIN to its path." ;;
+    *)    die "SP_TOR_BACKEND must be 'arti' or 'tor' (got '${SP_TOR_BACKEND}')" ;;
+  esac
+}
+
+start_tor_backend() {
+  case "${SP_TOR_BACKEND}" in
+    arti)
+      # Host Arti: real Tor egress, SOCKS bound to the host end of the veth so the
+      # namespace can reach it. Invocation mirrors src/bridge/proxy.rs.
+      info "starting host Arti SOCKS ${HOST_IP}:${SP_SOCKS_PORT} + DNS ${HOST_IP}:${SP_DNS_PORT}"
+      start_bg tor-backend -- env "HOME=${ARTI_HOME}" \
+        "${ARTI_BIN}" proxy --disable-fs-permission-checks \
+          -o "proxy.socks_listen=\"${HOST_IP}:${SP_SOCKS_PORT}\"" \
+          -o "proxy.dns_listen=\"${HOST_IP}:${SP_DNS_PORT}\""
+      ;;
+    tor)
+      # Debian/Ubuntu hosts often package tor but not Arti. Keep the same
+      # external contract: SOCKS and DNS listen on the host veth address only.
+      info "starting host tor SOCKS ${HOST_IP}:${SP_SOCKS_PORT} + DNS ${HOST_IP}:${SP_DNS_PORT}"
+      local tor_user_args=()
+      if id -u debian-tor >/dev/null 2>&1; then
+        chown -R debian-tor:debian-tor "${TOR_HOME}"
+        tor_user_args=(--User debian-tor)
+      fi
+      start_bg tor-backend -- \
+        "${TOR_BIN}" \
+          --RunAsDaemon 0 \
+          --DataDirectory "${TOR_HOME}" \
+          "${tor_user_args[@]}" \
+          --SocksPort "${HOST_IP}:${SP_SOCKS_PORT}" \
+          --DNSPort "${HOST_IP}:${SP_DNS_PORT}" \
+          --ClientOnly 1 \
+          --AvoidDiskWrites 1 \
+          --Log "notice stdout"
+      ;;
+  esac
 }
 
 wait_port_ns() { # ip port timeout -- probe from inside the namespace
@@ -227,7 +296,8 @@ cmd_down() {
   kill_pidfile socks-shim
   kill_pidfile dns-shim-udp
   kill_pidfile dns-shim-tcp
-  kill_pidfile arti
+  kill_pidfile tor-backend
+  delete_host_firewall_rules
   ns_exists && ip netns del "${SP_NS}" || true
   ip link show "${SP_HOST_VETH}" >/dev/null 2>&1 && ip link del "${SP_HOST_VETH}" || true
   rm -rf "${SP_STATE_DIR}"
@@ -302,9 +372,9 @@ cmd_status() {
     nsx timeout 5 socat -u OPEN:/dev/null TCP4:1.1.1.1:53
   # 6. Live: in-namespace name resolution works (through Arti DNS, over Tor).
   if nsx timeout 15 getent hosts check.torproject.org >/dev/null 2>&1; then
-    printf '  [PASS] in-namespace DNS resolves via Arti (over Tor)\n'; ok=$((ok+1))
+    printf '  [PASS] in-namespace DNS resolves via Tor backend\n'; ok=$((ok+1))
   else
-    printf '  [WARN] in-namespace DNS did not resolve (Arti DNS unsupported? bootstrapping? see arti.log)\n'
+    printf '  [WARN] in-namespace DNS did not resolve (backend DNS unsupported? bootstrapping? see tor-backend.log)\n'
   fi
   # 4. Live: egress through Tor actually works and is seen as Tor.
   if command -v curl >/dev/null 2>&1; then
@@ -312,7 +382,7 @@ cmd_status() {
          https://check.torproject.org/api/ip 2>/dev/null | grep -q '"IsTor":true'; then
       printf '  [PASS] egress via Tor works (check.torproject.org: IsTor=true)\n'; ok=$((ok+1))
     else
-      printf '  [WARN] Tor egress check inconclusive (offline? bootstrapping? see arti.log)\n'
+      printf '  [WARN] Tor egress check inconclusive (offline? bootstrapping? see tor-backend.log)\n'
     fi
   fi
 

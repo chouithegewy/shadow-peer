@@ -3,6 +3,8 @@ const MAX_MAGNET_LEN: usize = 8192;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SanitizedMagnet {
     pub magnet: String,
+    pub download_source: String,
+    pub web_seed_base: Option<String>,
     pub info_hash: String,
     pub dropped_udp_trackers: usize,
     pub dropped_unsupported_sources: usize,
@@ -26,6 +28,8 @@ pub fn sanitize_magnet_for_tor(input: &str) -> Result<SanitizedMagnet, String> {
     let mut dropped_udp_trackers = 0usize;
     let mut dropped_unsupported_sources = 0usize;
     let mut tor_compatible_sources = 0usize;
+    let mut exact_torrent_source = None;
+    let mut web_seed_base = None;
 
     for part in query.split('&').filter(|part| !part.is_empty()) {
         let (key, value) = part.split_once('=').unwrap_or((part, ""));
@@ -49,9 +53,21 @@ pub fn sanitize_magnet_for_tor(input: &str) -> Result<SanitizedMagnet, String> {
                     dropped_unsupported_sources += 1;
                 }
             }
-            "xs" | "as" | "ws" => {
+            "xs" | "as" => {
                 if is_http_url(&value_lower) {
                     tor_compatible_sources += 1;
+                    if exact_torrent_source.is_none() && is_torrent_metadata_url(&value_lower) {
+                        exact_torrent_source = Some(value_decoded.clone());
+                    }
+                    kept.push(part.to_string());
+                } else {
+                    dropped_unsupported_sources += 1;
+                }
+            }
+            "ws" => {
+                if is_http_url(&value_lower) {
+                    tor_compatible_sources += 1;
+                    web_seed_base.get_or_insert(value_decoded.clone());
                     kept.push(part.to_string());
                 } else {
                     dropped_unsupported_sources += 1;
@@ -80,8 +96,13 @@ pub fn sanitize_magnet_for_tor(input: &str) -> Result<SanitizedMagnet, String> {
         );
     }
 
+    let magnet = format!("magnet:?{}", kept.join("&"));
+    let download_source = exact_torrent_source.unwrap_or_else(|| magnet.clone());
+
     Ok(SanitizedMagnet {
-        magnet: format!("magnet:?{}", kept.join("&")),
+        magnet,
+        download_source,
+        web_seed_base,
         info_hash,
         dropped_udp_trackers,
         dropped_unsupported_sources,
@@ -129,6 +150,14 @@ fn is_base32_byte(byte: u8) -> bool {
 
 fn is_http_url(value: &str) -> bool {
     value.starts_with("http://") || value.starts_with("https://")
+}
+
+fn is_torrent_metadata_url(value: &str) -> bool {
+    value
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(value)
+        .ends_with(".torrent")
 }
 
 fn percent_decode_lossy(input: &str) -> String {
@@ -192,7 +221,26 @@ mod tests {
                 .magnet
                 .contains("https%3A%2F%2Ftracker.example%2Fannounce")
         );
+        assert_eq!(sanitized.download_source, sanitized.magnet);
+        assert!(sanitized.web_seed_base.is_none());
         assert!(!sanitized.magnet.contains("udp%3A"));
+    }
+
+    #[test]
+    fn prefers_exact_https_torrent_source_for_worker_downloads() {
+        let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&ws=https%3A%2F%2Fcdn.example%2Ftorrents%2F&xs=https%3A%2F%2Fcdn.example%2Ftorrents%2Fmovie.torrent";
+
+        let sanitized = sanitize_magnet_for_tor(magnet).unwrap();
+
+        assert_eq!(
+            sanitized.download_source,
+            "https://cdn.example/torrents/movie.torrent"
+        );
+        assert_eq!(
+            sanitized.web_seed_base.as_deref(),
+            Some("https://cdn.example/torrents/")
+        );
+        assert!(sanitized.magnet.contains("xs=https%3A%2F%2Fcdn.example"));
     }
 
     #[test]
