@@ -352,6 +352,7 @@ mod tests {
             rate_limit_per_minute: 10,
             max_workers: 1,
             shadow_peers_per_job: 1,
+            max_browser_shadow_peers_per_job: 0,
             worker_backend: "librqbit".to_string(),
             qbittorrent_url: None,
             qbittorrent_username: None,

@@ -314,10 +314,402 @@
           let useMse = true;
           let mseSourceBuffer = null;
           let mediaSource = null;
-          let queue = [];
           let activeFetches = 0;
           const maxActiveFetches = 4;
           let piecesCompleted = 0;
+          let isWorkerReady = false;
+          const opfsFilename = window.__keepSwarmActive ? `media-${jobId}-seed` : `media-${jobId}`;
+
+          // WebRTC / Swarm State
+          const myPeerId = `peer-${Math.random().toString(36).substr(2, 9)}`;
+          const remotePeers = new Map(); // peerId -> Set of piece indices
+          const connections = new Map(); // peerId -> RTCPeerConnection
+          const dataChannels = new Map(); // peerId -> RTCDataChannel
+
+          const urlParams = new URLSearchParams(window.location.search);
+          const token = urlParams.get('token');
+
+          function authenticatedFetch(url, options = {}) {
+            if (token) {
+              options.headers = options.headers || {};
+              options.headers['Authorization'] = `Bearer ${token}`;
+            }
+            return fetch(url, options);
+          }
+
+          async function registerBrowserPeer() {
+            try {
+              const res = await authenticatedFetch(`/api/jobs/${jobId}/browser-peers`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ peerId: myPeerId })
+              });
+              if (!res.ok) {
+                console.warn(`Browser peer registration failed: ${res.status}`);
+              }
+            } catch (err) {
+              console.error("Error registering browser peer:", err);
+            }
+          }
+
+          const pieces = [];
+          for (let i = 0; i < pieceCount; i++) {
+            const start = i * pieceLength;
+            const end = Math.min(start + pieceLength, totalLength) - 1;
+            pieces.push({
+              index: i,
+              start,
+              end,
+              status: 'pending',
+              rtcPeerId: null,
+              rtcTimeout: null
+            });
+          }
+
+          function cleanupSwarm() {
+            console.log("Cleaning up WebRTC swarm connections and EventSource");
+            if (eventSource) {
+              eventSource.close();
+            }
+            for (const pc of connections.values()) {
+              pc.close();
+            }
+            connections.clear();
+            dataChannels.clear();
+            remotePeers.clear();
+            for (const p of pieces) {
+              if (p.rtcTimeout) {
+                clearTimeout(p.rtcTimeout);
+                p.rtcTimeout = null;
+              }
+            }
+          }
+
+          if (window.__cleanupSwarm) {
+            try {
+              window.__cleanupSwarm();
+            } catch (e) {
+              console.error("Error in previous swarm cleanup:", e);
+            }
+          }
+          window.__cleanupSwarm = cleanupSwarm;
+
+          async function generateTurnCredentials(secretStr, usernameStr) {
+            const enc = new TextEncoder();
+            const secretKeyData = enc.encode(secretStr);
+            const clearText = enc.encode(usernameStr);
+
+            const key = await window.crypto.subtle.importKey(
+              "raw",
+              secretKeyData,
+              { name: "HMAC", hash: { name: "SHA-1" } },
+              false,
+              ["sign"]
+            );
+
+            const signature = await window.crypto.subtle.sign(
+              "HMAC",
+              key,
+              clearText
+            );
+
+            const bytes = new Uint8Array(signature);
+            let binary = "";
+            for (let i = 0; i < bytes.byteLength; i++) {
+              binary += String.fromCharCode(bytes[i]);
+            }
+            return window.btoa(binary);
+          }
+
+          async function sendSignal(sender, target, signal) {
+            try {
+              const res = await authenticatedFetch(`/api/jobs/${jobId}/signal`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json' },
+                body: JSON.stringify({ sender, target, signal })
+              });
+              if (!res.ok) {
+                console.warn(`Failed to send signal to ${target}: ${res.status}`);
+              }
+            } catch (err) {
+              console.error(`Error sending signal to ${target}:`, err);
+            }
+          }
+
+          async function createPeerConnection(peerId) {
+            let iceServers = [];
+            if (window.__testTurnConfig) {
+              const secret = window.__testTurnConfig.secret;
+              const uris = window.__testTurnConfig.uris || window.__testTurnConfig.urls || [];
+              const urls = Array.isArray(uris) ? uris : [uris];
+              const expiresAt = Math.floor(Date.now() / 1000) + 600;
+              const turnUsername = `${expiresAt}:${myPeerId}`;
+              const turnPassword = await generateTurnCredentials(secret, turnUsername);
+              iceServers.push({
+                urls: urls,
+                username: turnUsername,
+                credential: turnPassword
+              });
+            }
+
+            const pc = new RTCPeerConnection({
+              iceServers: iceServers,
+              iceTransportPolicy: 'relay'
+            });
+
+            pc.onicecandidate = (event) => {
+              if (event.candidate) {
+                sendSignal(myPeerId, peerId, event.candidate);
+              }
+            };
+
+            pc.onconnectionstatechange = () => {
+              console.log(`Connection state with ${peerId}: ${pc.connectionState}`);
+              if (pc.connectionState === 'failed' || pc.connectionState === 'closed') {
+                closeWebRTCConnection(peerId);
+              }
+            };
+
+            return pc;
+          }
+
+          async function initiateWebRTCConnection(peerId) {
+            if (connections.has(peerId)) return;
+            console.log(`Initiating WebRTC connection to ${peerId}`);
+
+            try {
+              const pc = await createPeerConnection(peerId);
+              connections.set(peerId, pc);
+
+              const dc = pc.createDataChannel("swarm-pieces");
+              setupDataChannel(peerId, dc);
+
+              const offer = await pc.createOffer();
+              await pc.setLocalDescription(offer);
+              await sendSignal(myPeerId, peerId, offer);
+            } catch (err) {
+              console.error(`Failed to initiate WebRTC connection to ${peerId}:`, err);
+            }
+          }
+
+          function closeWebRTCConnection(peerId) {
+            console.log(`Closing WebRTC connection with ${peerId}`);
+            const pc = connections.get(peerId);
+            if (pc) {
+              pc.close();
+              connections.delete(peerId);
+            }
+            dataChannels.delete(peerId);
+            remotePeers.delete(peerId);
+            for (const piece of pieces) {
+              if (piece.status === 'requested_webrtc' && piece.rtcPeerId === peerId) {
+                if (piece.rtcTimeout) {
+                  clearTimeout(piece.rtcTimeout);
+                  piece.rtcTimeout = null;
+                }
+                piece.rtcPeerId = null;
+                piece.status = 'pending';
+                activeFetches--;
+              }
+            }
+            processDownloadQueue();
+          }
+
+          async function handleIncomingSignal(sender, signal) {
+            console.log(`Handling incoming signal from ${sender}:`, signal);
+            try {
+              let pc = connections.get(sender);
+              if (!pc) {
+                pc = await createPeerConnection(sender);
+                connections.set(sender, pc);
+                pc.ondatachannel = (event) => {
+                  setupDataChannel(sender, event.channel);
+                };
+              }
+
+              if (signal.type === 'offer') {
+                await pc.setRemoteDescription(new RTCSessionDescription(signal));
+                const answer = await pc.createAnswer();
+                await pc.setLocalDescription(answer);
+                await sendSignal(myPeerId, sender, answer);
+              } else if (signal.type === 'answer') {
+                await pc.setRemoteDescription(new RTCSessionDescription(signal));
+              } else if (signal.candidate) {
+                await pc.addIceCandidate(new RTCIceCandidate(signal));
+              }
+            } catch (err) {
+              console.error(`Error handling incoming signal from ${sender}:`, err);
+            }
+          }
+
+          function setupDataChannel(peerId, channel) {
+            channel.binaryType = "arraybuffer";
+            dataChannels.set(peerId, channel);
+
+            channel.onopen = () => {
+              console.log(`Data channel with ${peerId} opened`);
+              processDownloadQueue();
+            };
+
+            channel.onclose = () => {
+              console.log(`Data channel with ${peerId} closed`);
+              closeWebRTCConnection(peerId);
+            };
+
+            channel.onerror = (err) => {
+              console.error(`Data channel with ${peerId} error:`, err);
+            };
+
+            channel.onmessage = async (event) => {
+              if (typeof event.data === 'string') {
+                try {
+                  const msg = JSON.parse(event.data);
+                  if (msg.type === 'request') {
+                    const index = msg.index;
+                    console.log(`Received request for piece ${index} from ${peerId}`);
+                    
+                    const root = await navigator.storage.getDirectory();
+                    const fileHandle = await root.getFileHandle(opfsFilename);
+                    const file = await fileHandle.getFile();
+                    const start = index * pieceLength;
+                    const end = Math.min(start + pieceLength, totalLength);
+                    const slice = file.slice(start, end);
+                    const arrayBuffer = await slice.arrayBuffer();
+
+                    const packet = new Uint8Array(4 + arrayBuffer.byteLength);
+                    const view = new DataView(packet.buffer);
+                    view.setUint32(0, index, false);
+                    packet.set(new Uint8Array(arrayBuffer), 4);
+
+                    if (channel.readyState === 'open') {
+                      channel.send(packet.buffer);
+                    }
+                  }
+                } catch (err) {
+                  console.error(`Failed to handle text message from ${peerId}:`, err);
+                }
+              } else if (event.data instanceof ArrayBuffer) {
+                try {
+                  const view = new DataView(event.data);
+                  const index = view.getUint32(0, false);
+                  const pieceData = new Uint8Array(event.data.slice(4));
+
+                  console.log(`Received binary piece ${index} from ${peerId}, writing...`);
+                  handleWebRTCResponse(index, pieceData);
+                } catch (err) {
+                  console.error(`Failed to handle binary message from ${peerId}:`, err);
+                }
+              }
+            };
+          }
+
+          function handleWebRTCResponse(index, pieceData) {
+            const piece = pieces[index];
+            if (!piece || piece.status !== 'requested_webrtc') return;
+
+            if (piece.rtcTimeout) {
+              clearTimeout(piece.rtcTimeout);
+              piece.rtcTimeout = null;
+            }
+
+            worker.postMessage({
+              type: 'WRITE_PIECE',
+              index: index,
+              data: pieceData
+            }, [pieceData.buffer]);
+          }
+
+          function processDownloadQueue() {
+            if (!isWorkerReady) return;
+            if (piecesCompleted === pieceCount) return;
+
+            while (activeFetches < maxActiveFetches) {
+              let chosenPiece = null;
+              let method = null;
+              let targetPeerId = null;
+
+              // 1. Try to find a piece we can download via WebRTC
+              for (const piece of pieces) {
+                if (piece.status !== 'pending') continue;
+
+                for (const [peerId, peerPieces] of remotePeers.entries()) {
+                  if (peerPieces.has(piece.index)) {
+                    const dc = dataChannels.get(peerId);
+                    if (dc && dc.readyState === 'open') {
+                      chosenPiece = piece;
+                      method = 'webrtc';
+                      targetPeerId = peerId;
+                      break;
+                    }
+                  }
+                }
+                if (chosenPiece) break;
+              }
+
+              // 2. If no WebRTC option, try Coordinator if allowed
+              if (!chosenPiece && !window.__disableCoordinatorFetch) {
+                for (const piece of pieces) {
+                  if (piece.status !== 'pending') continue;
+                  chosenPiece = piece;
+                  method = 'coordinator';
+                  break;
+                }
+              }
+
+              if (!chosenPiece) break;
+
+              if (method === 'webrtc') {
+                pieceStartWebRTC(chosenPiece, targetPeerId);
+              } else {
+                pieceStartCoordinator(chosenPiece);
+              }
+            }
+          }
+
+          function pieceStartWebRTC(piece, peerId) {
+            piece.status = 'requested_webrtc';
+            piece.rtcPeerId = peerId;
+            activeFetches++;
+            console.log(`Requesting piece ${piece.index} from ${peerId} via WebRTC`);
+
+            const dc = dataChannels.get(peerId);
+            if (dc && dc.readyState === 'open') {
+              dc.send(JSON.stringify({ type: 'request', index: piece.index }));
+            }
+
+            piece.rtcTimeout = setTimeout(() => {
+              console.log(`WebRTC request for piece ${piece.index} from ${peerId} timed out.`);
+              piece.rtcTimeout = null;
+              piece.rtcPeerId = null;
+
+              if (!window.__disableCoordinatorFetch) {
+                piece.status = 'requested_coordinator';
+                console.log(`Falling back to coordinator for piece ${piece.index}`);
+                worker.postMessage({
+                  type: 'FETCH_PIECE',
+                  index: piece.index,
+                  start: piece.start,
+                  end: piece.end
+                });
+              } else {
+                piece.status = 'pending';
+                activeFetches--;
+                processDownloadQueue();
+              }
+            }, 4000);
+          }
+
+          function pieceStartCoordinator(piece) {
+            piece.status = 'requested_coordinator';
+            activeFetches++;
+            console.log(`Requesting piece ${piece.index} from Coordinator`);
+            worker.postMessage({
+              type: 'FETCH_PIECE',
+              index: piece.index,
+              start: piece.start,
+              end: piece.end
+            });
+          }
 
           // Helper to append buffer to MSE sequentially
           const appendQueue = [];
@@ -375,7 +767,7 @@
               if (!useMse) {
                 console.log("Using Blob URL fallback for playback");
                 const root = await navigator.storage.getDirectory();
-                const fileHandle = await root.getFileHandle("media-" + jobId);
+                const fileHandle = await root.getFileHandle(opfsFilename);
                 const file = await fileHandle.getFile();
                 const blobUrl = URL.createObjectURL(file);
                 player.src = blobUrl;
@@ -385,19 +777,6 @@
             } catch (err) {
               console.error("Playback execution failed:", err);
               window.__pieceCacheError = err.message;
-            }
-          }
-
-          function processQueue() {
-            while (activeFetches < maxActiveFetches && queue.length > 0) {
-              const item = queue.shift();
-              activeFetches++;
-              worker.postMessage({
-                type: 'FETCH_PIECE',
-                index: item.index,
-                start: item.start,
-                end: item.end
-              });
             }
           }
 
@@ -435,6 +814,75 @@
             }
           }
 
+          await registerBrowserPeer();
+
+          let sseUrl = `/api/jobs/${jobId}/events?peer_id=${myPeerId}`;
+          if (token) {
+            sseUrl += `&token=${encodeURIComponent(token)}`;
+          }
+          const eventSource = new EventSource(sseUrl);
+
+          eventSource.onerror = (err) => {
+            console.error("EventSource connection error:", err);
+          };
+
+          eventSource.addEventListener('peer-update', (e) => {
+            try {
+              const payload = JSON.parse(e.data);
+              const peerId = payload.data.peerId || payload.data.peer_id;
+              const peerPieces = payload.data.pieces;
+              if (!peerId) return;
+              if (peerId === myPeerId) return;
+ 
+              remotePeers.set(peerId, new Set(peerPieces));
+              console.log(`Remote peer update: ${peerId} has pieces:`, peerPieces);
+ 
+              const hasPendingPiecesFromPeer = peerPieces.some(idx => pieces[idx] && pieces[idx].status === 'pending');
+              const isSeeder = piecesCompleted === pieceCount;
+              const remoteIsSeeder = peerPieces.length === pieceCount;
+ 
+              let shouldInitiate = false;
+              if (!isSeeder) {
+                if (remoteIsSeeder) {
+                  shouldInitiate = true;
+                } else if (hasPendingPiecesFromPeer) {
+                  shouldInitiate = myPeerId < peerId;
+                }
+              }
+ 
+              if (shouldInitiate && !connections.has(peerId)) {
+                initiateWebRTCConnection(peerId);
+              } else {
+                processDownloadQueue();
+              }
+            } catch (err) {
+              console.error("Error parsing peer-update event:", err);
+            }
+          });
+ 
+          eventSource.addEventListener('peer-left', (e) => {
+            try {
+              const payload = JSON.parse(e.data);
+              const peerId = payload.data.peerId || payload.data.peer_id;
+              if (!peerId) return;
+              closeWebRTCConnection(peerId);
+            } catch (err) {
+              console.error("Error parsing peer-left event:", err);
+            }
+          });
+
+          eventSource.addEventListener('signal', (e) => {
+            try {
+              const payload = JSON.parse(e.data);
+              const { sender, target, signal } = payload.data;
+              if (target === myPeerId) {
+                handleIncomingSignal(sender, signal);
+              }
+            } catch (err) {
+              console.error("Error parsing signal event:", err);
+            }
+          });
+
           const worker = new Worker('/piece-worker.js', { type: 'module' });
 
           worker.onmessage = async (e) => {
@@ -443,11 +891,23 @@
 
             if (type === 'READY') {
               console.log("Worker READY");
-              processQueue();
+              isWorkerReady = true;
+              processDownloadQueue();
             } else if (type === 'PIECE_SUCCESS') {
               const { index } = msg;
-              piecesCompleted++;
-              console.log("Piece SUCCESS:", index, `${piecesCompleted}/${pieceCount}`);
+              const piece = pieces[index];
+              if (piece && piece.status !== 'completed') {
+                piece.status = 'completed';
+                piecesCompleted++;
+                console.log("Piece SUCCESS:", index, `${piecesCompleted}/${pieceCount}`);
+
+                // Report HAVE to the coordinator
+                authenticatedFetch(`/api/jobs/${jobId}/pieces/have`, {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({ peerId: myPeerId, pieces: [index] })
+                }).catch(err => console.error("Error reporting piece have:", err));
+              }
 
               if (useMse && mseSourceBuffer) {
                 try {
@@ -455,7 +915,7 @@
                   const end = Math.min(start + pieceLength, totalLength);
                   
                   const root = await navigator.storage.getDirectory();
-                  const fileHandle = await root.getFileHandle("media-" + jobId);
+                  const fileHandle = await root.getFileHandle(opfsFilename);
                   const file = await fileHandle.getFile();
                   const slice = file.slice(start, end);
                   const arrayBuffer = await slice.arrayBuffer();
@@ -468,11 +928,14 @@
               }
 
               activeFetches--;
-              processQueue();
+              processDownloadQueue();
 
               if (piecesCompleted === pieceCount) {
                 console.log("All pieces loaded!");
                 worker.postMessage({ type: 'CLOSE' });
+                if (!window.__keepSwarmActive) {
+                  cleanupSwarm();
+                }
                 if (useMse && mediaSource && mediaSource.readyState === 'open') {
                   try {
                     mediaSource.endOfStream();
@@ -487,21 +950,16 @@
               console.error("Piece ERROR:", index, error);
               window.__pieceCacheError = error;
               worker.postMessage({ type: 'CLOSE' });
+              cleanupSwarm();
             } else if (type === 'CLOSED') {
               console.log("Worker CLOSED");
             }
           };
 
-          // Queue the pieces
-          for (let i = 0; i < pieceCount; i++) {
-            const start = i * pieceLength;
-            const end = Math.min(start + pieceLength, totalLength) - 1;
-            queue.push({ index: i, start, end });
-          }
-
           worker.postMessage({
             type: 'INIT',
             jobId,
+            opfsFilename,
             totalLength,
             pieceLength,
             pieceCount,

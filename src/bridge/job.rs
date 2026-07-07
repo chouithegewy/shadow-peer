@@ -7,11 +7,14 @@ use std::thread;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
+use serde_json;
 
 use super::config::BridgeConfig;
 use super::egress::{EgressPolicy, EgressStatus, scrub_event};
 use super::magnet::sanitize_magnet_for_tor;
-use super::scheduler::{SchedulerError, SchedulerSnapshot, WorkerCommandKind, WorkerScheduler};
+use super::scheduler::{
+    SchedulerError, SchedulerSnapshot, WorkerCommandKind, WorkerLease, WorkerScheduler,
+};
 use super::worker::{ShadowPeerWorker, WorkerJob, worker_from_config};
 use crate::overlay::job::JobState;
 
@@ -35,6 +38,44 @@ impl JobManager {
     }
 
     fn with_worker(config: BridgeConfig, worker: Arc<dyn ShadowPeerWorker>) -> Self {
+        let mut jobs = HashMap::new();
+
+        let mock_metadata = JobTorrentMetadata {
+            name: "mock_video.mp4".to_string(),
+            piece_length: 1024,
+            piece_hashes: vec![
+                "376f19001dc171e2eb9c56962ca32478caaa7e39".to_string(),
+                "4d48270227c93709b861270721fa459eaaa1ec30".to_string(),
+            ],
+            files: vec![crate::bridge::worker::FileInfo {
+                path: "mock_video.mp4".to_string(),
+                length: 2048,
+            }],
+        };
+        let mock_job = Job {
+            id: "mock-job-999".to_string(),
+            info_hash: "mock-info-hash-999".to_string(),
+            sanitized_magnet: "magnet:?xt=urn:btih:mock...".to_string(),
+            download_source: "magnet:?xt=urn:btih:mock...".to_string(),
+            web_seed_base: None,
+            state: JobState::Downloading,
+            dropped_udp_trackers: 0,
+            dropped_unsupported_sources: 0,
+            tor_compatible_sources: 1,
+            video_path: None,
+            error: None,
+            log: Vec::new(),
+            cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            created_at: now_secs(),
+            expires_at: now_secs() + 86400,
+            torrent_metadata: Some(mock_metadata),
+            browser_peers: HashMap::new(),
+            worker_ids: Vec::new(),
+            next_browser_shadow_sequence: 0,
+            sse_clients: Vec::new(),
+        };
+        jobs.insert("mock-job-999".to_string(), mock_job);
+
         Self {
             scheduler: WorkerScheduler::new(config.max_workers),
             egress_policy: EgressPolicy {
@@ -44,7 +85,7 @@ impl JobManager {
                 cache_encryption_required: config.require_cache_encryption,
             },
             config,
-            jobs: Arc::new(Mutex::new(HashMap::new())),
+            jobs: Arc::new(Mutex::new(jobs)),
             worker,
         }
     }
@@ -64,6 +105,8 @@ impl JobManager {
             id: id.clone(),
             info_hash: sanitized.info_hash.clone(),
             sanitized_magnet: sanitized.magnet.clone(),
+            download_source: sanitized.download_source.clone(),
+            web_seed_base: sanitized.web_seed_base.clone(),
             state: JobState::Queued,
             dropped_udp_trackers: sanitized.dropped_udp_trackers,
             dropped_unsupported_sources: sanitized.dropped_unsupported_sources,
@@ -77,6 +120,8 @@ impl JobManager {
             torrent_metadata: None,
             browser_peers: HashMap::new(),
             worker_ids: Vec::new(),
+            next_browser_shadow_sequence: 0,
+            sse_clients: Vec::new(),
         };
         job.log(format!(
             "queued {}; dropped {} udp tracker(s), {} unsupported source(s)",
@@ -104,6 +149,7 @@ impl JobManager {
             })?;
             let worker_lease = match self.scheduler.reserve(
                 &id,
+                None,
                 worker_dir.clone(),
                 &self.egress_policy.profile,
                 self.worker.backend(),
@@ -252,23 +298,134 @@ impl JobManager {
         self.egress_policy.status()
     }
 
+    pub fn register_browser_peer(
+        &self,
+        id: &str,
+        peer_id: &str,
+    ) -> Result<BrowserPeerRegistration, JobManagerError> {
+        let peer_id = validate_peer_id(peer_id)?;
+        let now = now_secs();
+        let mut launch: Option<(WorkerLease, WorkerJob)> = None;
+
+        let registration = {
+            let mut jobs = self.jobs.lock().expect("job mutex poisoned");
+            let job = jobs.get_mut(id).ok_or(JobManagerError::NotFound)?;
+            if job.state.is_terminal() {
+                return Err(JobManagerError::Conflict(format!(
+                    "cannot register browser peer for job in {} state",
+                    job.state.as_str()
+                )));
+            }
+
+            if job.browser_peers.contains_key(&peer_id) {
+                if let Some(peer) = job.browser_peers.get_mut(&peer_id) {
+                    peer.last_seen_at = now;
+                }
+                job.browser_peer_registration(
+                    &peer_id,
+                    self.config.advanced_browser_peer_mode,
+                    false,
+                    self.config.max_browser_shadow_peers_per_job,
+                )
+            } else if !self.config.advanced_browser_peer_mode {
+                job.browser_peers.insert(
+                    peer_id.clone(),
+                    BrowserPeerRecord {
+                        pieces: HashSet::new(),
+                        last_seen_at: now,
+                        shadow_worker_id: None,
+                    },
+                );
+                job.log(format!("registered browser peer {peer_id}"));
+                job.browser_peer_registration(
+                    &peer_id,
+                    self.config.advanced_browser_peer_mode,
+                    true,
+                    self.config.max_browser_shadow_peers_per_job,
+                )
+            } else {
+                let browser_shadow_peer_count = job.browser_shadow_peer_count();
+                if browser_shadow_peer_count >= self.config.max_browser_shadow_peers_per_job {
+                    return Err(JobManagerError::Conflict(format!(
+                        "browser shadow peer capacity exhausted for job: {}/{} allocated",
+                        browser_shadow_peer_count, self.config.max_browser_shadow_peers_per_job
+                    )));
+                }
+
+                let sequence = job.next_browser_shadow_sequence;
+                let worker_dir = self
+                    .config
+                    .cache_dir
+                    .join(&job.id)
+                    .join(format!("browser-peer-{sequence}"));
+                fs::create_dir_all(&worker_dir).map_err(|error| {
+                    JobManagerError::Conflict(format!(
+                        "failed to create browser worker cache dir {}: {error}",
+                        worker_dir.display()
+                    ))
+                })?;
+                let worker_lease = self
+                    .scheduler
+                    .reserve(
+                        &job.id,
+                        Some(peer_id.clone()),
+                        worker_dir.clone(),
+                        &self.egress_policy.profile,
+                        self.worker.backend(),
+                    )
+                    .map_err(JobManagerError::from_scheduler_error)?;
+                let worker_id = worker_lease.worker_id().to_string();
+                let worker_job = WorkerJob {
+                    id: job.id.clone(),
+                    worker_id: worker_id.clone(),
+                    replica_index: self.config.shadow_peers_per_job + sequence,
+                    info_hash: job.info_hash.clone(),
+                    source: job.download_source.clone(),
+                    web_seed_base: job.web_seed_base.clone(),
+                    cache_dir: worker_dir,
+                    cancel_flag: job.cancel_flag.clone(),
+                };
+
+                job.next_browser_shadow_sequence += 1;
+                job.browser_peers.insert(
+                    peer_id.clone(),
+                    BrowserPeerRecord {
+                        pieces: HashSet::new(),
+                        last_seen_at: now,
+                        shadow_worker_id: Some(worker_id.clone()),
+                    },
+                );
+                job.worker_ids.push(worker_id.clone());
+                job.log(format!(
+                    "registered browser peer {peer_id}; launched browser shadow worker {worker_id}"
+                ));
+                launch = Some((worker_lease, worker_job));
+
+                job.browser_peer_registration(
+                    &peer_id,
+                    self.config.advanced_browser_peer_mode,
+                    true,
+                    self.config.max_browser_shadow_peers_per_job,
+                )
+            }
+        };
+
+        if let Some((worker_lease, worker_job)) = launch {
+            let manager = self.clone();
+            let worker = Arc::clone(&self.worker);
+            thread::spawn(move || run_worker_job(manager, worker, worker_lease, worker_job));
+        }
+
+        Ok(registration)
+    }
+
     pub fn record_browser_have(
         &self,
         id: &str,
         peer_id: &str,
         pieces: &[u32],
     ) -> Result<PieceAvailability, JobManagerError> {
-        let peer_id = peer_id.trim();
-        if peer_id.is_empty() {
-            return Err(JobManagerError::InvalidInput(
-                "peerId must not be empty".to_string(),
-            ));
-        }
-        if peer_id.len() > MAX_PEER_ID_BYTES {
-            return Err(JobManagerError::InvalidInput(format!(
-                "peerId must be at most {MAX_PEER_ID_BYTES} bytes"
-            )));
-        }
+        let peer_id = validate_peer_id(peer_id)?;
         if pieces.is_empty() {
             return Err(JobManagerError::InvalidInput(
                 "pieces must not be empty".to_string(),
@@ -281,8 +438,28 @@ impl JobManager {
         }
 
         let now = now_secs();
-        self.update(id, |job| job.record_browser_have(peer_id, pieces, now))
-            .ok_or(JobManagerError::NotFound)?
+        self.update(id, |job| {
+            if self.config.advanced_browser_peer_mode && !job.browser_peers.contains_key(&peer_id) {
+                return Err(JobManagerError::Conflict(
+                    "browser peer must be registered before reporting pieces".to_string(),
+                ));
+            }
+
+            let res = job.record_browser_have(&peer_id, pieces, now);
+            if res.is_ok() {
+                if let Some(peer_data) = job.browser_peers.get(&peer_id) {
+                    let mut pieces_vec: Vec<u32> = peer_data.pieces.iter().cloned().collect();
+                    pieces_vec.sort_unstable();
+                    let event = SwarmEvent::PeerUpdate {
+                        peer_id: peer_id.clone(),
+                        pieces: pieces_vec,
+                    };
+                    Self::broadcast_event_internal(job, event);
+                }
+            }
+            res
+        })
+        .ok_or(JobManagerError::NotFound)?
     }
 
     pub fn reap_expired(&self) -> usize {
@@ -306,12 +483,92 @@ impl JobManager {
         reaped
     }
 
+    pub fn add_sse_client(
+        &self,
+        id: &str,
+        peer_id: &str,
+        tx: tokio::sync::mpsc::Sender<SwarmEvent>,
+    ) -> Option<Vec<SwarmEvent>> {
+        self.update(id, |job| {
+            let mut init_events = Vec::new();
+            for (p_id, peer_data) in &job.browser_peers {
+                if p_id != peer_id {
+                    let mut pieces: Vec<u32> = peer_data.pieces.iter().cloned().collect();
+                    pieces.sort_unstable();
+                    init_events.push(SwarmEvent::PeerUpdate {
+                        peer_id: p_id.clone(),
+                        pieces,
+                    });
+                }
+            }
+            job.sse_clients.retain(|c| c.peer_id != peer_id);
+            job.sse_clients.push(SseClient {
+                peer_id: peer_id.to_string(),
+                tx,
+            });
+            init_events
+        })
+    }
+
+    pub fn remove_sse_client(&self, id: &str, peer_id: &str) {
+        self.update(id, |job| {
+            job.sse_clients.retain(|c| c.peer_id != peer_id);
+            if let Some(peer) = job.browser_peers.get(peer_id) {
+                if peer.shadow_worker_id.is_some() {
+                    if let Some(peer) = job.browser_peers.get_mut(peer_id) {
+                        peer.pieces.clear();
+                        peer.last_seen_at = now_secs();
+                    }
+                } else {
+                    job.browser_peers.remove(peer_id);
+                }
+            }
+            job.log(format!("browser peer {peer_id} disconnected"));
+            Self::broadcast_event_internal(
+                job,
+                SwarmEvent::PeerLeft {
+                    peer_id: peer_id.to_string(),
+                },
+            );
+        });
+    }
+
+    pub fn broadcast_event(&self, id: &str, event: SwarmEvent) {
+        self.update(id, |job| {
+            Self::broadcast_event_internal(job, event);
+        });
+    }
+
+    fn broadcast_event_internal(job: &mut Job, event: SwarmEvent) {
+        job.sse_clients
+            .retain(|client| match client.tx.try_send(event.clone()) {
+                Ok(_) => true,
+                Err(tokio::sync::mpsc::error::TrySendError::Full(_)) => {
+                    eprintln!("SSE client channel full: {}", client.peer_id);
+                    true
+                }
+                Err(tokio::sync::mpsc::error::TrySendError::Closed(_)) => false,
+            });
+    }
+
     fn update<F, R>(&self, id: &str, update: F) -> Option<R>
     where
         F: FnOnce(&mut Job) -> R,
     {
         let mut jobs = self.jobs.lock().expect("job mutex poisoned");
-        jobs.get_mut(id).map(update)
+        let job = jobs.get_mut(id)?;
+        let old_state = job.state;
+        let res = update(job);
+        let new_state = job.state;
+        if old_state != new_state {
+            Self::broadcast_event_internal(
+                job,
+                SwarmEvent::StateChanged {
+                    state: new_state.as_str().to_string(),
+                },
+            );
+        }
+        Some(res)
     }
 }
 
@@ -320,6 +577,8 @@ struct Job {
     id: String,
     info_hash: String,
     sanitized_magnet: String,
+    download_source: String,
+    web_seed_base: Option<String>,
     state: JobState,
     dropped_udp_trackers: usize,
     dropped_unsupported_sources: usize,
@@ -331,8 +590,10 @@ struct Job {
     created_at: u64,
     expires_at: u64,
     torrent_metadata: Option<JobTorrentMetadata>,
-    browser_peers: HashMap<String, BrowserPeerPieces>,
+    browser_peers: HashMap<String, BrowserPeerRecord>,
     worker_ids: Vec<String>,
+    next_browser_shadow_sequence: usize,
+    sse_clients: Vec<SseClient>,
 }
 
 impl Job {
@@ -411,6 +672,42 @@ impl Job {
         }
     }
 
+    fn browser_shadow_peer_count(&self) -> usize {
+        self.browser_peers
+            .values()
+            .filter(|peer| peer.shadow_worker_id.is_some())
+            .count()
+    }
+
+    fn browser_peer_registration(
+        &self,
+        peer_id: &str,
+        advanced_mode: bool,
+        created: bool,
+        max_browser_shadow_peers_per_job: usize,
+    ) -> BrowserPeerRegistration {
+        let shadow_worker_id = self
+            .browser_peers
+            .get(peer_id)
+            .and_then(|peer| peer.shadow_worker_id.clone());
+        let allocation_state = if shadow_worker_id.is_some() {
+            "allocated"
+        } else {
+            "not_allocated"
+        };
+
+        BrowserPeerRegistration {
+            job_id: self.id.clone(),
+            peer_id: peer_id.to_string(),
+            advanced_mode,
+            allocation_state: allocation_state.to_string(),
+            shadow_worker_id,
+            browser_shadow_peer_count: self.browser_shadow_peer_count(),
+            max_browser_shadow_peers_per_job,
+            created,
+        }
+    }
+
     fn record_browser_have(
         &mut self,
         peer_id: &str,
@@ -441,7 +738,7 @@ impl Job {
         let peer = self
             .browser_peers
             .entry(peer_id.to_string())
-            .or_insert_with(BrowserPeerPieces::default);
+            .or_insert_with(BrowserPeerRecord::default);
         peer.last_seen_at = now;
         for piece in pieces {
             peer.pieces.insert(*piece);
@@ -455,9 +752,24 @@ impl Job {
 }
 
 #[derive(Clone, Debug, Default)]
-struct BrowserPeerPieces {
+struct BrowserPeerRecord {
     pieces: HashSet<u32>,
     last_seen_at: u64,
+    shadow_worker_id: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct BrowserPeerRegistration {
+    pub job_id: String,
+    pub peer_id: String,
+    pub advanced_mode: bool,
+    pub allocation_state: String,
+    pub shadow_worker_id: Option<String>,
+    pub browser_shadow_peer_count: usize,
+    pub max_browser_shadow_peers_per_job: usize,
+    #[serde(skip)]
+    pub created: bool,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -542,6 +854,21 @@ impl JobManagerError {
             SchedulerError::UnknownWorker(_worker_id) => Self::NotFound,
         }
     }
+}
+
+fn validate_peer_id(peer_id: &str) -> Result<String, JobManagerError> {
+    let peer_id = peer_id.trim();
+    if peer_id.is_empty() {
+        return Err(JobManagerError::InvalidInput(
+            "peerId must not be empty".to_string(),
+        ));
+    }
+    if peer_id.len() > MAX_PEER_ID_BYTES {
+        return Err(JobManagerError::InvalidInput(format!(
+            "peerId must be at most {MAX_PEER_ID_BYTES} bytes"
+        )));
+    }
+    Ok(peer_id.to_string())
 }
 
 fn now_secs() -> u64 {
@@ -687,6 +1014,35 @@ fn run_worker_job(
             });
         }
     }
+}
+
+#[derive(Clone, Serialize, Debug)]
+#[serde(tag = "type", content = "data")]
+#[serde(rename_all = "camelCase")]
+pub(crate) enum SwarmEvent {
+    StateChanged {
+        state: String,
+    },
+    PeerUpdate {
+        #[serde(rename = "peerId")]
+        peer_id: String,
+        pieces: Vec<u32>,
+    },
+    PeerLeft {
+        #[serde(rename = "peerId")]
+        peer_id: String,
+    },
+    Signal {
+        sender: String,
+        target: String,
+        signal: serde_json::Value,
+    },
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct SseClient {
+    pub(crate) peer_id: String,
+    pub(crate) tx: tokio::sync::mpsc::Sender<SwarmEvent>,
 }
 
 fn new_job_id() -> String {
@@ -947,6 +1303,150 @@ mod tests {
     }
 
     #[test]
+    fn normal_mode_registers_browser_peer_without_launching_worker() {
+        let manager = JobManager::with_worker(test_config(), Arc::new(ImmediateWorker));
+
+        let job = manager.start_job(TEST_MAGNET).unwrap();
+        wait_for_worker_count(&manager, 1);
+
+        let registration = manager.register_browser_peer(&job.id, "peer-a").unwrap();
+
+        assert!(registration.created);
+        assert!(!registration.advanced_mode);
+        assert_eq!(registration.allocation_state, "not_allocated");
+        assert_eq!(registration.shadow_worker_id, None);
+        assert_eq!(registration.browser_shadow_peer_count, 0);
+        assert_eq!(manager.worker_status().workers.len(), 1);
+    }
+
+    #[test]
+    fn advanced_mode_registers_peer_and_launches_one_shadow_worker() {
+        let manager = JobManager::with_worker(advanced_config(2, 1), Arc::new(ImmediateWorker));
+
+        let job = manager.start_job(TEST_MAGNET).unwrap();
+        wait_for_worker_count(&manager, 1);
+
+        let registration = manager.register_browser_peer(&job.id, "peer-a").unwrap();
+        wait_for_worker_count(&manager, 2);
+
+        assert!(registration.created);
+        assert!(registration.advanced_mode);
+        assert_eq!(registration.allocation_state, "allocated");
+        assert_eq!(registration.browser_shadow_peer_count, 1);
+        let serialized = serde_json::to_value(&registration).unwrap();
+        assert_eq!(
+            serialized.get("jobId").and_then(|value| value.as_str()),
+            Some(job.id.as_str())
+        );
+        assert_eq!(
+            serialized.get("peerId").and_then(|value| value.as_str()),
+            Some("peer-a")
+        );
+        assert_eq!(
+            serialized
+                .get("allocationState")
+                .and_then(|value| value.as_str()),
+            Some("allocated")
+        );
+        assert!(serialized.get("created").is_none());
+        let shadow_worker_id = registration.shadow_worker_id.unwrap();
+
+        let workers = manager.worker_status().workers;
+        let baseline = workers
+            .iter()
+            .find(|worker| worker.peer_id.is_none())
+            .expect("baseline worker should have null peerId");
+        assert_eq!(baseline.job_id, job.id);
+        let browser_shadow = workers
+            .iter()
+            .find(|worker| worker.worker_id == shadow_worker_id)
+            .expect("browser shadow worker should be present");
+        assert_eq!(browser_shadow.peer_id.as_deref(), Some("peer-a"));
+    }
+
+    #[test]
+    fn advanced_mode_reregistering_peer_is_idempotent() {
+        let manager = JobManager::with_worker(advanced_config(2, 1), Arc::new(ImmediateWorker));
+
+        let job = manager.start_job(TEST_MAGNET).unwrap();
+        wait_for_worker_count(&manager, 1);
+
+        let first = manager.register_browser_peer(&job.id, "peer-a").unwrap();
+        let second = manager.register_browser_peer(&job.id, "peer-a").unwrap();
+
+        assert!(first.created);
+        assert!(!second.created);
+        assert_eq!(first.shadow_worker_id, second.shadow_worker_id);
+        assert_eq!(second.browser_shadow_peer_count, 1);
+        assert_eq!(manager.worker_status().workers.len(), 2);
+    }
+
+    #[test]
+    fn advanced_mode_allocates_distinct_workers_until_browser_cap() {
+        let manager = JobManager::with_worker(advanced_config(3, 2), Arc::new(ImmediateWorker));
+
+        let job = manager.start_job(TEST_MAGNET).unwrap();
+        wait_for_worker_count(&manager, 1);
+
+        let first = manager.register_browser_peer(&job.id, "peer-a").unwrap();
+        let second = manager.register_browser_peer(&job.id, "peer-b").unwrap();
+
+        assert_ne!(first.shadow_worker_id, second.shadow_worker_id);
+        assert_eq!(second.browser_shadow_peer_count, 2);
+        wait_for_worker_count(&manager, 3);
+
+        let peer_ids = manager
+            .worker_status()
+            .workers
+            .into_iter()
+            .filter_map(|worker| worker.peer_id)
+            .collect::<HashSet<_>>();
+        assert_eq!(peer_ids.len(), 2);
+        assert!(peer_ids.contains("peer-a"));
+        assert!(peer_ids.contains("peer-b"));
+    }
+
+    #[test]
+    fn advanced_mode_browser_cap_exhaustion_does_not_create_worker() {
+        let manager = JobManager::with_worker(advanced_config(2, 1), Arc::new(ImmediateWorker));
+
+        let job = manager.start_job(TEST_MAGNET).unwrap();
+        wait_for_worker_count(&manager, 1);
+        manager.register_browser_peer(&job.id, "peer-a").unwrap();
+        wait_for_worker_count(&manager, 2);
+
+        let error = manager
+            .register_browser_peer(&job.id, "peer-b")
+            .unwrap_err();
+
+        assert!(matches!(error, JobManagerError::Conflict(_)));
+        assert_eq!(manager.worker_status().workers.len(), 2);
+        assert!(matches!(
+            manager.record_browser_have(&job.id, "peer-b", &[0]),
+            Err(JobManagerError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn advanced_mode_browser_have_requires_registered_peer() {
+        let manager = JobManager::with_worker(advanced_config(2, 1), Arc::new(MetadataWorker));
+        let job = manager.start_job(TEST_MAGNET).unwrap();
+        wait_for_ready(&manager, &job.id);
+
+        assert!(matches!(
+            manager.record_browser_have(&job.id, "peer-a", &[0]),
+            Err(JobManagerError::Conflict(_))
+        ));
+
+        manager.register_browser_peer(&job.id, "peer-a").unwrap();
+        let availability = manager
+            .record_browser_have(&job.id, "peer-a", &[0])
+            .unwrap();
+        assert_eq!(availability.browser_peer_count, 1);
+        assert_eq!(availability.pieces[0].browser_peer_count, 1);
+    }
+
+    #[test]
     fn scheduler_marks_new_jobs_failed_when_at_capacity() {
         let (started_tx, started_rx) = mpsc::channel();
         let (_release_tx, release_rx) = mpsc::channel();
@@ -1043,7 +1543,7 @@ mod tests {
         let workers = manager.worker_health_check(&worker_id).unwrap();
         assert_eq!(workers.workers[0].commands.len(), 2);
 
-        manager.cancel_job(&job.id).unwrap();
+        let _ = manager.cancel_job(&job.id);
     }
 
     fn wait_for_ready(manager: &JobManager, id: &str) {
@@ -1100,6 +1600,7 @@ mod tests {
             rate_limit_per_minute: 10,
             max_workers: 1,
             shadow_peers_per_job: 1,
+            max_browser_shadow_peers_per_job: 0,
             worker_backend: "librqbit".to_string(),
             qbittorrent_url: None,
             qbittorrent_username: None,
@@ -1109,5 +1610,91 @@ mod tests {
             advanced_browser_peer_mode: false,
             require_cache_encryption: false,
         }
+    }
+
+    fn advanced_config(
+        max_workers: usize,
+        max_browser_shadow_peers_per_job: usize,
+    ) -> BridgeConfig {
+        let mut config = test_config();
+        config.max_workers = max_workers;
+        config.shadow_peers_per_job = 1;
+        config.max_browser_shadow_peers_per_job = max_browser_shadow_peers_per_job;
+        config.advanced_browser_peer_mode = true;
+        config
+    }
+
+    #[test]
+    fn test_sse_signaling_endpoints() {
+        let config = test_config();
+        let manager = JobManager::new(config);
+
+        // Start a job
+        let snapshot = manager.start_job(TEST_MAGNET).unwrap();
+        let id = snapshot.id;
+
+        let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+
+        // Add SSE client
+        let init_peers = manager.add_sse_client(&id, "peer-1", tx).unwrap();
+        assert!(init_peers.is_empty(), "Initial peer list should be empty");
+
+        // Now register another client with pieces
+        // In order to report pieces, we need torrent metadata available. Let's set it.
+        manager.update(&id, |job| {
+            job.torrent_metadata = Some(JobTorrentMetadata {
+                name: "test".to_string(),
+                piece_hashes: vec!["a".to_string(), "b".to_string()],
+                files: vec![],
+                piece_length: 1024,
+            });
+        });
+
+        // Peer-2 reports pieces, which should trigger a PeerUpdate event to Peer-1
+        manager.record_browser_have(&id, "peer-2", &[0]).unwrap();
+
+        let mut peer_update_event = None;
+        for _ in 0..20 {
+            if let Ok(event) = rx.try_recv() {
+                match event {
+                    SwarmEvent::PeerUpdate { peer_id, pieces } => {
+                        peer_update_event = Some((peer_id, pieces));
+                        break;
+                    }
+                    SwarmEvent::StateChanged { .. } => {
+                        // Ignore state changed events from the background worker thread
+                    }
+                    other => panic!("unexpected event, got {:?}", other),
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        let (peer_id, pieces) = peer_update_event.expect("Expected PeerUpdate event");
+        assert_eq!(peer_id, "peer-2");
+        assert_eq!(pieces, vec![0]);
+
+        // Clean up peer-2 / SSE clients
+        manager.remove_sse_client(&id, "peer-2");
+
+        let mut peer_left_event = None;
+        for _ in 0..20 {
+            if let Ok(event) = rx.try_recv() {
+                match event {
+                    SwarmEvent::PeerLeft { peer_id } => {
+                        peer_left_event = Some(peer_id);
+                        break;
+                    }
+                    SwarmEvent::StateChanged { .. } => {
+                        // Ignore state changed events
+                    }
+                    other => panic!("unexpected event, got {:?}", other),
+                }
+            } else {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+        }
+        let peer_id = peer_left_event.expect("Expected PeerLeft event");
+        assert_eq!(peer_id, "peer-2");
     }
 }

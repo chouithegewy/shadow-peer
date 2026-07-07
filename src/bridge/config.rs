@@ -18,6 +18,7 @@ pub struct BridgeConfig {
     pub rate_limit_per_minute: u32,
     pub max_workers: usize,
     pub shadow_peers_per_job: usize,
+    pub max_browser_shadow_peers_per_job: usize,
     pub worker_backend: String,
     pub qbittorrent_url: Option<String>,
     pub qbittorrent_username: Option<String>,
@@ -37,6 +38,13 @@ impl BridgeConfig {
             .unwrap_or_else(|| PathBuf::from("target/bridge-cache"));
         let auth_token = env::var("BRIDGE_AUTH_TOKEN").ok().filter(|s| !s.is_empty());
 
+        let max_workers = env_usize("BRIDGE_MAX_WORKERS", 1)?;
+        let shadow_peers_per_job = env_usize("BRIDGE_SHADOW_PEERS_PER_JOB", 1)?;
+        let max_browser_shadow_peers_per_job = env_usize(
+            "BRIDGE_MAX_BROWSER_SHADOW_PEERS_PER_JOB",
+            max_workers.saturating_sub(shadow_peers_per_job),
+        )?;
+
         Ok(Self {
             bind,
             cache_dir,
@@ -49,8 +57,9 @@ impl BridgeConfig {
             job_ttl: Duration::from_secs(env_u64("BRIDGE_JOB_TTL_SECS", 24 * 60 * 60)?),
             auth_token_ttl: Duration::from_secs(env_u64("BRIDGE_AUTH_TOKEN_TTL_SECS", 60 * 60)?),
             rate_limit_per_minute: env_u64("BRIDGE_RATE_LIMIT", 10)? as u32,
-            max_workers: env_usize("BRIDGE_MAX_WORKERS", 1)?,
-            shadow_peers_per_job: env_usize("BRIDGE_SHADOW_PEERS_PER_JOB", 1)?,
+            max_workers,
+            shadow_peers_per_job,
+            max_browser_shadow_peers_per_job,
             worker_backend: env::var("BRIDGE_WORKER_BACKEND")
                 .unwrap_or_else(|_| "librqbit".to_string()),
             qbittorrent_url: env::var("QBITTORRENT_URL").ok().filter(|s| !s.is_empty()),
@@ -115,11 +124,25 @@ impl BridgeConfig {
             ));
         }
 
-        if self.advanced_browser_peer_mode {
+        if self.advanced_browser_peer_mode && self.max_browser_shadow_peers_per_job == 0 {
             return Err(
-                "BRIDGE_ADVANCED_BROWSER_PEER_MODE is feature-gated; practical multi-worker mode is supported first"
+                "BRIDGE_MAX_BROWSER_SHADOW_PEERS_PER_JOB must be at least 1 when BRIDGE_ADVANCED_BROWSER_PEER_MODE is enabled"
                     .to_string(),
             );
+        }
+
+        let total_requested_workers = self
+            .shadow_peers_per_job
+            .checked_add(self.max_browser_shadow_peers_per_job)
+            .ok_or_else(|| {
+                "BRIDGE_SHADOW_PEERS_PER_JOB + BRIDGE_MAX_BROWSER_SHADOW_PEERS_PER_JOB overflowed"
+                    .to_string()
+            })?;
+        if total_requested_workers > self.max_workers {
+            return Err(format!(
+                "BRIDGE_SHADOW_PEERS_PER_JOB ({}) + BRIDGE_MAX_BROWSER_SHADOW_PEERS_PER_JOB ({}) cannot exceed BRIDGE_MAX_WORKERS ({})",
+                self.shadow_peers_per_job, self.max_browser_shadow_peers_per_job, self.max_workers
+            ));
         }
 
         if self.require_cache_encryption {
@@ -187,6 +210,7 @@ mod tests {
             rate_limit_per_minute: 10,
             max_workers: 1,
             shadow_peers_per_job: 1,
+            max_browser_shadow_peers_per_job: 0,
             worker_backend: "librqbit".to_string(),
             qbittorrent_url: None,
             qbittorrent_username: None,
@@ -201,11 +225,32 @@ mod tests {
     }
 
     #[test]
-    fn rejects_advanced_browser_peer_mode_until_feature_gate_is_lifted() {
+    fn accepts_advanced_browser_peer_mode_when_capacity_allows() {
+        let mut config = valid_config();
+        config.max_workers = 2;
+        config.advanced_browser_peer_mode = true;
+        config.max_browser_shadow_peers_per_job = 1;
+
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_advanced_browser_peer_mode_without_browser_shadow_capacity() {
         let mut config = valid_config();
         config.advanced_browser_peer_mode = true;
+        config.max_browser_shadow_peers_per_job = 0;
 
-        assert!(config.validate().unwrap_err().contains("feature-gated"));
+        assert!(config.validate().unwrap_err().contains("at least 1"));
+    }
+
+    #[test]
+    fn rejects_browser_shadow_cap_above_total_capacity() {
+        let mut config = valid_config();
+        config.max_workers = 2;
+        config.shadow_peers_per_job = 1;
+        config.max_browser_shadow_peers_per_job = 2;
+
+        assert!(config.validate().unwrap_err().contains("cannot exceed"));
     }
 
     #[test]
@@ -249,6 +294,7 @@ mod tests {
             rate_limit_per_minute: 10,
             max_workers: 1,
             shadow_peers_per_job: 1,
+            max_browser_shadow_peers_per_job: 0,
             worker_backend: "librqbit".to_string(),
             qbittorrent_url: None,
             qbittorrent_username: None,

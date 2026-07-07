@@ -23,6 +23,7 @@ struct SchedulerState {
 struct WorkerRecord {
     worker_id: String,
     job_id: String,
+    peer_id: Option<String>,
     state: WorkerState,
     capacity: usize,
     cache_path: PathBuf,
@@ -73,6 +74,7 @@ impl WorkerScheduler {
     pub(crate) fn reserve(
         &self,
         job_id: &str,
+        peer_id: Option<String>,
         cache_path: PathBuf,
         egress_profile: &str,
         backend: &str,
@@ -96,6 +98,7 @@ impl WorkerScheduler {
         let mut worker = WorkerRecord {
             worker_id: worker_id.clone(),
             job_id: job_id.to_string(),
+            peer_id,
             state: WorkerState::Starting,
             capacity: 1,
             cache_path,
@@ -300,6 +303,7 @@ impl WorkerRecord {
         WorkerSnapshot {
             worker_id: self.worker_id.clone(),
             job_id: self.job_id.clone(),
+            peer_id: self.peer_id.clone(),
             state: self.state,
             capacity: self.capacity,
             cache_path: self.cache_path.display().to_string(),
@@ -334,6 +338,7 @@ pub(crate) struct SchedulerSnapshot {
 pub(crate) struct WorkerSnapshot {
     pub worker_id: String,
     pub job_id: String,
+    pub peer_id: Option<String>,
     pub state: WorkerState,
     pub capacity: usize,
     pub cache_path: String,
@@ -401,10 +406,22 @@ mod tests {
     fn scheduler_enforces_capacity() {
         let scheduler = WorkerScheduler::new(1);
         let first = scheduler
-            .reserve("job1", PathBuf::from("/tmp/job1"), "tor-socks", "librqbit")
+            .reserve(
+                "job1",
+                None,
+                PathBuf::from("/tmp/job1"),
+                "tor-socks",
+                "librqbit",
+            )
             .unwrap();
         let error = scheduler
-            .reserve("job2", PathBuf::from("/tmp/job2"), "tor-socks", "librqbit")
+            .reserve(
+                "job2",
+                None,
+                PathBuf::from("/tmp/job2"),
+                "tor-socks",
+                "librqbit",
+            )
             .unwrap_err();
 
         assert_eq!(error, SchedulerError::AtCapacity { active: 1, max: 1 });
@@ -412,7 +429,13 @@ mod tests {
         first.mark_ready();
         assert!(
             scheduler
-                .reserve("job2", PathBuf::from("/tmp/job2"), "tor-socks", "librqbit")
+                .reserve(
+                    "job2",
+                    None,
+                    PathBuf::from("/tmp/job2"),
+                    "tor-socks",
+                    "librqbit",
+                )
                 .is_ok()
         );
     }
@@ -423,6 +446,7 @@ mod tests {
         let lease = scheduler
             .reserve(
                 "job1",
+                None,
                 PathBuf::from("/cache/job1"),
                 "tor-socks",
                 "librqbit",
@@ -437,6 +461,9 @@ mod tests {
         assert_eq!(snapshot.workers[0].worker_id, lease.worker_id());
         assert_eq!(snapshot.workers[0].state, WorkerState::Running);
         assert_eq!(snapshot.workers[0].job_id, "job1");
+        assert_eq!(snapshot.workers[0].peer_id, None);
+        let serialized = serde_json::to_value(&snapshot.workers[0]).unwrap();
+        assert!(serialized.get("peerId").unwrap().is_null());
         assert_eq!(snapshot.workers[0].backend, "librqbit");
         assert!(snapshot.workers[0].events.len() >= 2);
     }
@@ -447,6 +474,7 @@ mod tests {
         let lease = scheduler
             .reserve(
                 "job1",
+                Some("browser-peer-a".to_string()),
                 PathBuf::from("/cache/job1"),
                 "tor-socks",
                 "librqbit",
@@ -462,6 +490,15 @@ mod tests {
             .unwrap();
 
         let snapshot = scheduler.snapshot();
+        assert_eq!(
+            snapshot.workers[0].peer_id.as_deref(),
+            Some("browser-peer-a")
+        );
+        let serialized = serde_json::to_value(&snapshot.workers[0]).unwrap();
+        assert_eq!(
+            serialized.get("peerId").and_then(|value| value.as_str()),
+            Some("browser-peer-a")
+        );
         assert_eq!(snapshot.workers[0].priority, 7);
         assert_eq!(
             snapshot.workers[0].commands[0].command,

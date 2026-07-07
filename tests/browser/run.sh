@@ -32,8 +32,20 @@ bridge_url="http://127.0.0.1:$bridge_port"
 # Sintel (public domain, WebTorrent free list) — accepted by the sanitizer via https webseed.
 magnet='magnet:?xt=urn:btih:08ada5a7a6183aae1e09d831df6748d566095a10&dn=Sintel&tr=udp%3A%2F%2Fexplodie.org%3A6969&tr=udp%3A%2F%2Ftracker.coppersurfer.tk%3A6969&tr=udp%3A%2F%2Ftracker.empire-js.us%3A1337&tr=udp%3A%2F%2Ftracker.leechers-paradise.org%3A6969&tr=udp%3A%2F%2Ftracker.opentrackr.org%3A1337&tr=wss%3A%2F%2Ftracker.btorrent.xyz&tr=wss%3A%2F%2Ftracker.fastcast.nz&tr=wss%3A%2F%2Ftracker.openwebtorrent.com&ws=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2F&xs=https%3A%2F%2Fwebtorrent.io%2Ftorrents%2Fsintel.torrent'
 
-stub=""; srv=""; chrome=""
-cleanup() { for p in "$chrome" "$srv" "$stub"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done; }
+stub=""; srv=""; chrome=""; turnserver_pid=""; docker_started=""
+cleanup() {
+  for p in "$chrome" "$srv" "$stub" "$turnserver_pid"; do [ -n "$p" ] && kill "$p" 2>/dev/null; done
+  if [ -n "$docker_started" ]; then
+    echo "== stopping & removing coturn-test container =="
+    if command -v docker >/dev/null 2>&1 && docker ps >/dev/null 2>&1; then
+      docker stop coturn-test >/dev/null 2>&1
+      docker rm coturn-test >/dev/null 2>&1
+    elif command -v podman >/dev/null 2>&1; then
+      podman stop coturn-test >/dev/null 2>&1
+      podman rm coturn-test >/dev/null 2>&1
+    fi
+  fi
+}
 trap cleanup EXIT
 
 wait_port() { # host port -> 0 when connectable
@@ -78,6 +90,51 @@ if ! wait_port 127.0.0.1 "$socks_port"; then
   echo "FAIL: stub SOCKS did not come up"; sed -n '1,20p' "$work/stub_socks.log"; exit 1
 fi
 
+echo "== starting coturn server on 127.0.0.1:3478 =="
+if command -v docker >/dev/null 2>&1 && docker ps >/dev/null 2>&1; then
+  echo "== starting coturn via docker =="
+  docker rm -f coturn-test >/dev/null 2>&1
+  docker run -d --name coturn-test --network=host docker.io/coturn/coturn:latest --listening-port 3478 --listening-ip 127.0.0.1 --static-auth-secret shared-turn-secret-123 --realm localhost --verbose --allow-loopback-peers
+  if [ $? -eq 0 ]; then
+    docker_started=1
+  else
+    echo "WARNING: failed to start coturn via docker, trying turnserver on host"
+  fi
+elif command -v podman >/dev/null 2>&1; then
+  echo "== starting coturn via podman =="
+  podman rm -f coturn-test >/dev/null 2>&1
+  podman run -d --name coturn-test --network=host docker.io/coturn/coturn:latest --listening-port 3478 --listening-ip 127.0.0.1 --static-auth-secret shared-turn-secret-123 --realm localhost --verbose --allow-loopback-peers
+  if [ $? -eq 0 ]; then
+    docker_started=1
+  else
+    echo "WARNING: failed to start coturn via podman, trying turnserver on host"
+  fi
+fi
+
+if [ -z "$docker_started" ]; then
+  if command -v turnserver >/dev/null 2>&1; then
+    echo "== starting coturn via turnserver on host =="
+    turnserver --listening-port 3478 --alt-port 0 --tls-port 0 --alt-tls-port 0 --listening-ip 127.0.0.1 --user-db-file "" --static-auth-secret "shared-turn-secret-123" --realm localhost --verbose --log-file "$work/turnserver.log" --simple-log --no-stdout-log --no-loopback-peers --no-multicast-peers &
+    turnserver_pid=$!
+  else
+    echo "FAIL: neither docker nor turnserver command is available"
+    exit 2
+  fi
+fi
+
+wait_port 127.0.0.1 3478 || {
+  echo "FAIL: coturn did not come up on port 3478"
+  if [ -n "$docker_started" ]; then
+    echo "== container logs =="
+    if command -v docker >/dev/null 2>&1 && docker ps >/dev/null 2>&1; then
+      docker logs coturn-test
+    elif command -v podman >/dev/null 2>&1; then
+      podman logs coturn-test
+    fi
+  fi
+  exit 1
+}
+
 echo "== bridge on $bridge_url =="
 BRIDGE_BIND="127.0.0.1:$bridge_port" BRIDGE_SKIP_ARTI_START=1 BRIDGE_JOB_TIMEOUT_SECS=5 \
   BRIDGE_CACHE_DIR="$work/cache" ARTI_SOCKS_ADDR="127.0.0.1:$socks_port" \
@@ -103,6 +160,27 @@ fi
 echo "== running browser piece cache and mock playback test =="
 node "$here/piece_cache.mjs" "$bridge_url" "$cdp_port" "$magnet"
 status=$?
+if [ $status -ne 0 ]; then
+  echo "FAIL: piece_cache.mjs failed with status $status"
+  echo "== server-side bridge log (for context) =="
+  sed -n '1,15p' "$work/bridge.log" 2>/dev/null
+  exit $status
+fi
+
+echo "== running browser WebRTC swarm E2E test =="
+node "$here/swarm_test.mjs" "$bridge_url" "$cdp_port" "$magnet"
+status=$?
+
+if [ $status -ne 0 ]; then
+  if [ -n "$docker_started" ]; then
+    echo "== coturn container logs on failure =="
+    if command -v docker >/dev/null 2>&1 && docker ps >/dev/null 2>&1; then
+      docker logs coturn-test
+    elif command -v podman >/dev/null 2>&1; then
+      podman logs coturn-test
+    fi
+  fi
+fi
 
 echo "== server-side bridge log (for context) =="
 sed -n '1,15p' "$work/bridge.log" 2>/dev/null

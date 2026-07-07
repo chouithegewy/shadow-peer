@@ -1,99 +1,87 @@
-# Project: ShadowPeer Browser Verified Cache (M3)
+# Project: ShadowPeer Browser Verified Cache & Swarm (M3 & M4)
 
 ## Architecture
-The Browser Verified Cache (Milestone 3) introduces client-side torrent piece download, hash verification, Origin Private File System (OPFS) storage, and playback via Media Source Extensions (MSE).
+The system consists of the Rust Bridge, the client main thread (`index.html`), the Web Worker (`piece-worker.js`), and other browser peers forming a swarm.
+
+### M3: Browser Verified Cache
+The browser downloads pieces from the bridge, verifies them via WASM, caches them in OPFS, and plays them via MSE.
+
+### M4: Private Browser Swarm
+P2P WebRTC DataChannel piece exchange using relay-only TURN connections orchestrated by coordinator SSE signaling.
 
 ```
-[Main Thread (index.html)]
-  │
-  ├── 1. POST /api/jobs (magnet) ────► [Bridge API]
-  ├── 2. Poll job status until ready
-  ├── 3. GET /api/jobs/{id}/metadata ◄─── (piece length, piece hashes)
-  │
-  ├── 4. Spawn Web Worker (piece-worker.js)
-  │      │
-  │      ├── postMessage(INIT, metadata) ──► [piece-worker.js]
-  │      │                                    │
-  │      │                                    ├── 5. Instantiate WasmPieceVerifier
-  │      │                                    ├── 6. Create OPFS SyncAccessHandle
-  │      │                                    │
-  │      ◄── postMessage(READY) ──────────────┤
-  │                                           │
-  ├── 7. Direct Worker to Fetch Pieces ───────► (For each piece index: FETCH_PIECE)
-  │                                           │
-  │                                           ├── 8. GET /media/{id} (Range: bytes=X-Y)
-  │                                           ├── 9. verify_piece() via WASM
-  │                                           ├── 10. Write synchronously to OPFS
-  │                                           │
-  │      ◄── postMessage(PIECE_SUCCESS) ──────┤
-  │
-  ├── 11. Read verified pieces from OPFS
-  ├── 12. Transmux to fragmented MP4 (using mp4box.js if available)
-  └── 13. Feed into MSE SourceBuffer / play video
+                  ┌────────────────────────────────────────┐
+                  │              Rust Bridge               │
+                  │  (SSE /events & POST /signal Router)   │
+                  └──────────▲──────────────────▲──────────┘
+                             │ (Signaling/SSE)  │
+             GET /events &   │                  │ GET /events &
+             POST /signal    │                  │ POST /signal
+                             ▼                  ▼
+                     ┌───────────────┐  WebRTC  ┌───────────────┐
+                     │    Browser    │◄────────►│    Browser    │
+                     │    Peer A     │  (Data   │    Peer B     │
+                     │ (OPFS Cache)  │ Channel) │ (OPFS Cache)  │
+                     └───────────────┘          └───────────────┘
 ```
 
 ## Code Layout
-- `index.html` — User interface and main thread coordination logic. Handles Media Source Extensions, OPFS reading, and worker dispatching.
-- `piece-worker.js` — Web Worker script. Downloads pieces, runs WASM verifier, and writes to OPFS using synchronous sync access handles.
-- `pkg/shadowpeer.js` & `pkg/shadowpeer_bg.wasm` — Wasm bindings for the verifier, compiled from `src/wasm.rs` and `src/overlay/verify.rs`. Served by the bridge.
-- `src/bridge/http.rs` — Rust bridge HTTP server. Serves index.html, static worker/wasm files, job APIs, and media endpoints.
-- `tests/browser/piece_cache.mjs` — Puppeteer E2E test verifying OPFS caching and MSE playback.
-- `tests/browser/run.sh` — Test runner script.
+- `index.html` — User interface and main thread coordination logic. Handles Media Source Extensions, OPFS reading, WebRTC connection establishment, and worker dispatching.
+- `piece-worker.js` — Web Worker script. Downloads pieces (from coordinator or WebRTC inputs), runs WASM verifier, and writes to OPFS.
+- `pkg/` — Wasm bindings for the verifier.
+- `src/bridge/http.rs` — Axum HTTP server routing and handlers (includes jobs, events, signals).
+- `src/bridge/job.rs` — Job structures, coordinator state, and SSE client registration/broadcast.
+- `tests/browser/piece_cache.mjs` — CDP E2E test verifying OPFS caching and MSE playback.
+- `tests/browser/swarm_test.mjs` — CDP E2E test verifying dual-browser context WebRTC swarming.
+- `tests/browser/run.sh` — Test runner script starting coturn, bridge, and browser tests.
 
 ## Milestones
 | # | Name | Scope | Dependencies | Status |
 |---|---|---|---|---|
-| 1 | M3.1: Architecture & Interface Contracts | Design overall layout, create scope docs. | None | DONE |
-| 2 | M3.2: E2E Test Suite Development | Create `piece_cache.mjs` and update `run.sh` to run it. | M3.1 | DONE |
-| 3 | M3.3: Web Worker OPFS Storage | Implement `piece-worker.js` for range fetch, WASM verification, and OPFS sync write. | M3.2 | DONE |
-| 4 | M3.4: MSE Playback & Transmuxing | Update `index.html` to integrate with the worker, read from OPFS, and feed MSE. | M3.3 | DONE |
-| 5 | M3.5: Integration & Verification | Run all tests (browser, Cargo), audit integrity, check zero regressions. | M3.4 | DONE |
+| 1 | M3.1: Architecture & Contracts | Design overall layout, create scope docs. | None | DONE |
+| 2 | M3.2: E2E Test Suite Development | Create `piece_cache.mjs` and update `run.sh`. | M3.1 | DONE |
+| 3 | M3.3: Web Worker OPFS Storage | Implement `piece-worker.js` for range fetch and WASM verifier. | M3.2 | DONE |
+| 4 | M3.4: MSE Playback & Transmuxing | Update `index.html` for MSE and worker integration. | M3.3 | DONE |
+| 5 | M3.5: Integration & Verification | Run all tests and audit integrity. | M3.4 | DONE |
+| 6 | M4.1: Architecture & Interface Contracts | Design WebRTC signaling, SSE events, and update `PROJECT.md`. | M3.5 | DONE |
+| 7 | M4.2: E2E Test Suite & Coturn Setup | Update `run.sh` to start coturn; create `swarm_test.mjs`. | M4.1 | IN_PROGRESS |
+| 8 | M4.3: Bridge Signaling Endpoints | Implement `GET /events` and `POST /signal` in coordinator. | M4.2 | PLANNED |
+| 9 | M4.4: WebRTC Peer Connections | Implement client WebRTC relay connections and binary piece transfer. | M4.3 | PLANNED |
+| 10| M4.5: Integration & Verification | Verify E2E swarm test, audit integrity, ensure zero regressions. | M4.4 | PLANNED |
 
 ## Interface Contracts
 ### Main Thread ↔ Web Worker (`piece-worker.js`)
 - **Main → Worker**:
-  - `INIT` message:
-    ```json
-    {
-      "type": "INIT",
-      "jobId": "string",
-      "totalLength": number,
-      "pieceLength": number,
-      "pieceHashes": ["string"]
-    }
-    ```
-  - `FETCH_PIECE` message:
-    ```json
-    {
-      "type": "FETCH_PIECE",
-      "index": number,
-      "start": number,
-      "end": number
-    }
-    ```
-  - `CLOSE` message:
-    ```json
-    {
-      "type": "CLOSE"
-    }
-    ```
+  - `INIT` message: `{ type: "INIT", jobId, totalLength, pieceLength, pieceHashes }`
+  - `FETCH_PIECE` message: `{ type: "FETCH_PIECE", index, start, end }`
+  - `WRITE_PIECE` message: `{ type: "WRITE_PIECE", index, data }` (data is Uint8Array)
+  - `CLOSE` message: `{ type: "CLOSE" }`
 - **Worker → Main**:
-  - `READY` message: `{ "type": "READY" }`
-  - `PIECE_SUCCESS` message: `{ "type": "PIECE_SUCCESS", "index": number }`
-  - `PIECE_ERROR` message: `{ "type": "PIECE_ERROR", "index": number, "error": "string" }`
-  - `CLOSED` message: `{ "type": "CLOSED" }`
+  - `READY` message: `{ type: "READY" }`
+  - `PIECE_SUCCESS` message: `{ type: "PIECE_SUCCESS", index }`
+  - `PIECE_ERROR` message: `{ type: "PIECE_ERROR", index, error }`
+  - `CLOSED` message: `{ type: "CLOSED" }`
 
-### OPFS File Naming
-- Reconstructed video file name in OPFS: `media-[jobId]` (e.g. `media-mock-job-999`).
+### SSE Events (`GET /api/jobs/{job_id}/events`)
+Sent with standard event stream format:
+- `event: state-changed`, `data: { type: "stateChanged", data: { state: "..." } }`
+- `event: peer-update`, `data: { type: "peerUpdate", data: { peerId: "...", pieces: [number] } }`
+- `event: peer-left`, `data: { type: "peerLeft", data: { peerId: "..." } }`
+- `event: signal`, `data: { type: "signal", data: { sender: "...", target: "...", signal: {...} } }`
 
-### Media Endpoint Interface
-- `GET /media/{id}` returns standard partial content status `206 Partial Content` when called with `Range: bytes=start-end`.
-- `GET /api/jobs/{id}/metadata` returns:
-  ```json
-  {
-    "id": "string",
-    "pieceLength": number,
-    "pieceHashes": ["string"],
-    "files": [{ "path": "string", "length": number }]
-  }
-  ```
+### Signaling Endpoint (`POST /api/jobs/{job_id}/signal`)
+Request body:
+```json
+{
+  "sender": "string",
+  "target": "string",
+  "signal": {}
+}
+```
+
+### DataChannel Protocol
+- **Piece Request (JSON string)**:
+  `{ "type": "request", "index": number }`
+- **Piece Data Response (Binary ArrayBuffer)**:
+  - First 4 bytes: `uint32` Big-Endian Piece Index
+  - Remaining bytes: Raw piece data payload

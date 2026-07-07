@@ -5,17 +5,24 @@ use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
 use axum::http::header::{AUTHORIZATION, RANGE, RETRY_AFTER};
 use axum::http::{HeaderMap, Response, StatusCode};
 use axum::middleware::{self, Next};
+use axum::response::sse::{Event as SseEvent, KeepAlive, Sse};
 use axum::response::{Html, IntoResponse, Response as AxumResponse};
 use axum::routing::{get, post};
 use axum::{Json, Router, extract::Request};
+use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
 use std::net::SocketAddr;
+use std::pin::Pin;
+use std::task::{Context, Poll};
 use tokio::runtime::Builder as TokioRuntimeBuilder;
 
 use super::auth::{mint_token, verify_token};
 use super::config::BridgeConfig;
 use super::egress::EgressStatus;
-use super::job::{JobManager, JobManagerError, JobSnapshot, PieceAvailability};
+use super::job::{
+    BrowserPeerRegistration, JobManager, JobManagerError, JobSnapshot, PieceAvailability,
+    SwarmEvent,
+};
 use super::media::read_file_response;
 use super::ratelimit::{RateLimitMetrics, RateLimiter};
 use super::scheduler::SchedulerSnapshot;
@@ -88,7 +95,10 @@ async fn run_http_server_async(config: BridgeConfig) -> Result<(), String> {
         .route("/api/jobs/{id}", get(get_job).delete(cancel_job))
         .route("/api/jobs/{id}/metadata", get(get_job_metadata))
         .route("/api/jobs/{id}/pieces", get(get_job_pieces))
+        .route("/api/jobs/{id}/browser-peers", post(register_browser_peer))
         .route("/api/jobs/{id}/pieces/have", post(report_pieces_have))
+        .route("/api/jobs/{id}/events", get(subscribe_job_events))
+        .route("/api/jobs/{id}/signal", post(post_job_signal))
         .route("/api/workers", get(list_workers))
         .route("/api/workers/{id}/health", post(worker_health_check))
         .route("/api/workers/{id}/cleanup", post(worker_cleanup))
@@ -196,14 +206,31 @@ async fn auth_middleware(
             .and_then(|h| h.to_str().ok())
             .unwrap_or("");
 
-        if !auth_header.starts_with("Bearer ") {
-            return Err(ApiError::new(
-                StatusCode::UNAUTHORIZED,
-                "missing or malformed bearer token".to_string(),
-            ));
-        }
+        let token = if auth_header.starts_with("Bearer ") {
+            &auth_header["Bearer ".len()..]
+        } else {
+            let query = req.uri().query().unwrap_or("");
+            let mut found_token = None;
+            for pair in query.split('&') {
+                let mut parts = pair.splitn(2, '=');
+                if let (Some(k), Some(v)) = (parts.next(), parts.next()) {
+                    if k == "token" {
+                        found_token = Some(v);
+                        break;
+                    }
+                }
+            }
+            match found_token {
+                Some(tok) => tok,
+                None => {
+                    return Err(ApiError::new(
+                        StatusCode::UNAUTHORIZED,
+                        "missing or malformed bearer token".to_string(),
+                    ));
+                }
+            }
+        };
 
-        let token = &auth_header["Bearer ".len()..];
         if verify_token(secret, token).is_err() {
             return Err(ApiError::new(
                 StatusCode::UNAUTHORIZED,
@@ -326,6 +353,29 @@ async fn get_job_pieces(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
+struct RegisterBrowserPeerRequest {
+    peer_id: String,
+}
+
+async fn register_browser_peer(
+    State(app_state): State<AppState>,
+    Path(id): Path<String>,
+    Json(payload): Json<RegisterBrowserPeerRequest>,
+) -> Result<(StatusCode, Json<BrowserPeerRegistration>), ApiError> {
+    let registration = app_state
+        .manager
+        .register_browser_peer(&id, &payload.peer_id)
+        .map_err(ApiError::from_job_error)?;
+    let status = if registration.created {
+        StatusCode::CREATED
+    } else {
+        StatusCode::OK
+    };
+    Ok((status, Json(registration)))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 struct HavePiecesRequest {
     peer_id: String,
     pieces: Vec<u32>,
@@ -341,6 +391,103 @@ async fn report_pieces_have(
         .record_browser_have(&id, &payload.peer_id, &payload.pieces)
         .map(Json)
         .map_err(ApiError::from_job_error)
+}
+
+struct SseStream {
+    job_id: String,
+    peer_id: String,
+    manager: JobManager,
+    rx: tokio::sync::mpsc::Receiver<SwarmEvent>,
+}
+
+impl Stream for SseStream {
+    type Item = Result<SseEvent, std::convert::Infallible>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.as_mut().get_mut();
+        match this.rx.poll_recv(cx) {
+            Poll::Ready(Some(event)) => {
+                let serialized = serde_json::to_string(&event).unwrap_or_default();
+                let event_type = match event {
+                    SwarmEvent::StateChanged { .. } => "state-changed",
+                    SwarmEvent::PeerUpdate { .. } => "peer-update",
+                    SwarmEvent::PeerLeft { .. } => "peer-left",
+                    SwarmEvent::Signal { .. } => "signal",
+                };
+                let sse_event = SseEvent::default().event(event_type).data(serialized);
+                Poll::Ready(Some(Ok(sse_event)))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl Drop for SseStream {
+    fn drop(&mut self) {
+        self.manager.remove_sse_client(&self.job_id, &self.peer_id);
+    }
+}
+
+#[derive(Deserialize)]
+struct SseParams {
+    #[serde(alias = "peerId")]
+    peer_id: String,
+}
+
+async fn subscribe_job_events(
+    State(app_state): State<AppState>,
+    Path(job_id): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<SseParams>,
+) -> Result<Sse<impl Stream<Item = Result<SseEvent, std::convert::Infallible>>>, ApiError> {
+    let (tx, rx) = tokio::sync::mpsc::channel(100);
+
+    let initial_peers = app_state
+        .manager
+        .add_sse_client(&job_id, &params.peer_id, tx.clone())
+        .ok_or_else(ApiError::not_found)?;
+
+    for peer_evt in initial_peers {
+        let _ = tx.try_send(peer_evt);
+    }
+
+    let stream = SseStream {
+        job_id,
+        peer_id: params.peer_id,
+        manager: app_state.manager.clone(),
+        rx,
+    };
+
+    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+}
+
+#[derive(Deserialize, Serialize, Clone)]
+#[serde(rename_all = "camelCase")]
+struct SignalRequest {
+    sender: String,
+    target: String,
+    signal: serde_json::Value,
+}
+
+async fn post_job_signal(
+    State(app_state): State<AppState>,
+    Path(job_id): Path<String>,
+    Json(payload): Json<SignalRequest>,
+) -> Result<StatusCode, ApiError> {
+    if app_state.manager.snapshot(&job_id).is_none() {
+        return Err(ApiError::not_found());
+    }
+
+    app_state.manager.broadcast_event(
+        &job_id,
+        SwarmEvent::Signal {
+            sender: payload.sender,
+            target: payload.target,
+            signal: payload.signal,
+        },
+    );
+
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn list_workers(State(app_state): State<AppState>) -> Json<SchedulerSnapshot> {

@@ -6,6 +6,7 @@ import init, { WasmPieceVerifier } from "./pkg/shadowpeer.js";
 let verifier = null;
 let accessHandle = null;
 let jobId = null;
+let pieceLength = 0;
 
 function decodeHex(hexStr) {
   const bytes = new Uint8Array(hexStr.length / 2);
@@ -22,7 +23,9 @@ self.onmessage = async (e) => {
   if (type === "INIT") {
     try {
       jobId = msg.jobId;
-      const { totalLength, pieceLength, pieceCount, pieceHashes } = msg;
+      const opfsFilename = msg.opfsFilename || ("media-" + jobId);
+      const { totalLength, pieceCount, pieceHashes } = msg;
+      pieceLength = msg.pieceLength;
 
       await init();
 
@@ -40,7 +43,7 @@ self.onmessage = async (e) => {
       );
 
       const root = await navigator.storage.getDirectory();
-      const fileHandle = await root.getFileHandle("media-" + jobId, { create: true });
+      const fileHandle = await root.getFileHandle(opfsFilename, { create: true });
       accessHandle = await fileHandle.createSyncAccessHandle();
 
       self.postMessage({ type: "READY" });
@@ -66,6 +69,28 @@ self.onmessage = async (e) => {
       const outcome = verifier.verify_piece(index, new Uint8Array(buffer));
       if (outcome === "Verified") {
         accessHandle.write(new Uint8Array(buffer), { at: start });
+        accessHandle.flush();
+        self.postMessage({ type: "PIECE_SUCCESS", index });
+      } else {
+        self.postMessage({ type: "PIECE_ERROR", index, error: "Verification failed: " + outcome });
+      }
+    } catch (err) {
+      self.postMessage({ type: "PIECE_ERROR", index, error: err.message });
+    }
+  } else if (type === "WRITE_PIECE") {
+    const { index, data } = msg;
+    try {
+      if (!verifier) {
+        throw new Error("Verifier not initialized");
+      }
+      if (!accessHandle) {
+        throw new Error("Access handle not initialized");
+      }
+
+      const outcome = verifier.verify_piece(index, data);
+      if (outcome === "Verified") {
+        const offset = index * pieceLength;
+        accessHandle.write(data, { at: offset });
         accessHandle.flush();
         self.postMessage({ type: "PIECE_SUCCESS", index });
       } else {
