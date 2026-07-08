@@ -172,6 +172,14 @@ impl JobManager {
             self.update(&id, |job| {
                 job.worker_ids.push(worker_id.clone());
             });
+            if !self.config.disable_exit_ip_probe {
+                spawn_exit_ip_probe(
+                    worker_lease.clone(),
+                    self.config.socks_addr,
+                    self.config.exit_ip_refresh,
+                    cancel_flag.clone(),
+                );
+            }
             let manager = self.clone();
             let worker = Arc::clone(&self.worker);
             let worker_job = WorkerJob {
@@ -897,6 +905,35 @@ fn now_secs() -> u64 {
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs()
+}
+
+fn spawn_exit_ip_probe(
+    lease: crate::bridge::scheduler::WorkerLease,
+    socks_addr: std::net::SocketAddr,
+    refresh: std::time::Duration,
+    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+) {
+    thread::spawn(move || {
+        let runtime = match tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+        {
+            Ok(runtime) => runtime,
+            Err(_) => return,
+        };
+        runtime.block_on(async move {
+            loop {
+                if cancel_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                    break;
+                }
+                match crate::bridge::exit_ip::probe_exit_ip(socks_addr).await {
+                    Ok(info) => lease.set_exit_ip(info),
+                    Err(error) => println!("exit-ip probe failed: {error}"),
+                }
+                tokio::time::sleep(refresh).await;
+            }
+        });
+    });
 }
 
 fn run_worker_job(
@@ -1634,6 +1671,9 @@ mod tests {
             turn_uris: vec![],
             advanced_browser_peer_mode: false,
             require_cache_encryption: false,
+            trust_forwarded_for: false,
+            exit_ip_refresh: Duration::from_secs(300),
+            disable_exit_ip_probe: false,
         }
     }
 

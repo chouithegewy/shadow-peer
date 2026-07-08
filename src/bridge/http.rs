@@ -17,6 +17,7 @@ use tokio::runtime::Builder as TokioRuntimeBuilder;
 
 use super::auth::{mint_token, verify_token};
 use super::cache::create_private_dir;
+use super::client_ip::client_ip;
 use super::config::BridgeConfig;
 use super::egress::EgressStatus;
 use super::job::{
@@ -70,6 +71,7 @@ async fn run_http_server_async(config: BridgeConfig) -> Result<(), String> {
         require_turn: config.require_turn,
         turn_secret: config.turn_secret.clone(),
         turn_uris: config.turn_uris.clone(),
+        trust_forwarded_for: config.trust_forwarded_for,
     };
 
     let manager_clone = manager.clone();
@@ -96,6 +98,7 @@ async fn run_http_server_async(config: BridgeConfig) -> Result<(), String> {
         .route("/pkg/shadowpeer.js", get(serve_shadowpeer_js))
         .route("/pkg/shadowpeer_bg.wasm", get(serve_shadowpeer_wasm))
         .route("/api/auth", post(mint_auth_token))
+        .route("/api/whoami", get(whoami))
         .route("/api/jobs", get(list_jobs).post(create_job))
         .route("/api/jobs/{id}", get(get_job).delete(cancel_job))
         .route("/api/jobs/{id}/metadata", get(get_job_metadata))
@@ -327,6 +330,7 @@ struct AppState {
     require_turn: bool,
     turn_secret: Option<String>,
     turn_uris: Vec<String>,
+    trust_forwarded_for: bool,
 }
 
 async fn auth_middleware(
@@ -397,12 +401,33 @@ struct AuthResponse {
     token: String,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct WhoamiResponse {
+    client_ip: String,
+    via: String,
+}
+
+async fn whoami(
+    State(app_state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
+) -> Json<WhoamiResponse> {
+    let (ip, source) = client_ip(&headers, addr, app_state.trust_forwarded_for);
+    Json(WhoamiResponse {
+        client_ip: ip.to_string(),
+        via: source.as_str().to_string(),
+    })
+}
+
 async fn mint_auth_token(
     State(app_state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     Json(payload): Json<AuthRequest>,
 ) -> Result<Json<AuthResponse>, ApiError> {
-    if let Err(retry_after) = app_state.rate_limiter.check(addr.ip()) {
+    let (client, _source) = client_ip(&headers, addr, app_state.trust_forwarded_for);
+    if let Err(retry_after) = app_state.rate_limiter.check(client) {
         let mut err = ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate limit exceeded".to_string(),
@@ -431,9 +456,11 @@ async fn list_jobs(State(app_state): State<AppState>) -> Json<Vec<JobSnapshot>> 
 async fn create_job(
     State(app_state): State<AppState>,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    headers: HeaderMap,
     body: Bytes,
 ) -> Result<(StatusCode, Json<JobSnapshot>), ApiError> {
-    if let Err(retry_after) = app_state.rate_limiter.check(addr.ip()) {
+    let (client, _source) = client_ip(&headers, addr, app_state.trust_forwarded_for);
+    if let Err(retry_after) = app_state.rate_limiter.check(client) {
         let mut err = ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate limit exceeded".to_string(),
@@ -989,5 +1016,23 @@ mod tests {
         assert!(metrics.contains("shadowpeer_egress_check_ok{check=\"profile\"} 1"));
         assert!(metrics.contains("shadowpeer_turn_check_ok{check=\"tcp_reachable\"} 0"));
         assert!(metrics.contains("shadowpeer_health_ok 0"));
+    }
+
+    #[test]
+    fn whoami_prefers_trusted_forwarded_for() {
+        use axum::http::HeaderMap;
+        use super::super::client_ip::{client_ip, ClientIpSource};
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "203.0.113.7".parse().unwrap());
+        let socket = "127.0.0.1:9".parse().unwrap();
+
+        let (ip, source) = client_ip(&headers, socket, true);
+        assert_eq!(ip.to_string(), "203.0.113.7");
+        assert_eq!(source.as_str(), "x-forwarded-for");
+
+        let (ip, source) = client_ip(&headers, socket, false);
+        assert_eq!(ip.to_string(), "127.0.0.1");
+        assert_eq!(source.as_str(), "socket");
     }
 }

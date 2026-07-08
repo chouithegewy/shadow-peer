@@ -135,6 +135,28 @@
         font-size: 0.95rem;
       }
 
+      .network-panel {
+        grid-column: 1 / -1;
+        border: 1px solid #d0cbc0;
+        background: #ffffff;
+        padding: 9px 10px;
+      }
+
+      .network-panel h3 {
+        margin: 0 0 6px;
+        font-size: 0.85rem;
+        color: #66645f;
+      }
+
+      .net-row {
+        display: flex;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 3px 0;
+        font-size: 0.85rem;
+        overflow-wrap: anywhere;
+      }
+
       #log {
         min-height: 92px;
         margin-top: 10px;
@@ -199,6 +221,14 @@
           <span>Media</span>
           <strong id="media-state">not ready</strong>
         </div>
+
+        <div class="network-panel">
+          <h3>Network</h3>
+          <div class="net-row"><span>You → coordinator</span><strong id="net-client-ip">unknown</strong></div>
+          <div class="net-row"><span>Shadow peer(s) → swarm</span><strong id="net-exit-ips">unknown</strong></div>
+          <div class="net-row"><span>Browser swarm</span><strong id="net-swarm-peers">none</strong></div>
+          <div class="net-row"><span>Swarm sees you as</span><strong id="net-self-candidates">unknown</strong></div>
+        </div>
       </section>
 
       <pre id="log"></pre>
@@ -226,6 +256,75 @@
       let pollTimer = 0;
       let activeJobId = '';
       let isCachingStarted = false;
+
+      // Hoisted to module scope (rather than inside startPieceCachingAndPlayback)
+      // so that top-level code — e.g. refreshClientIp/refreshSwarmView below —
+      // can reach the same auth token and the same live `connections` map that
+      // the WebRTC swarm code populates.
+      const urlParams = new URLSearchParams(window.location.search);
+      const token = urlParams.get('token');
+
+      function authenticatedFetch(url, options = {}) {
+        if (token) {
+          options.headers = options.headers || {};
+          options.headers['Authorization'] = `Bearer ${token}`;
+        }
+        return fetch(url, options);
+      }
+
+      let connections = new Map(); // peerId -> RTCPeerConnection (reassigned per job)
+
+      async function refreshClientIp() {
+        try {
+          const res = await authenticatedFetch('/api/whoami');
+          if (!res.ok) return;
+          const data = await res.json();
+          document.getElementById('net-client-ip').textContent =
+            `${data.clientIp} (via ${data.via})`;
+        } catch (_) { /* leave 'unknown' */ }
+      }
+      refreshClientIp();
+
+      async function refreshExitIps(jobId) {
+        try {
+          const res = await authenticatedFetch('/api/workers');
+          if (!res.ok) return;
+          const snapshot = await res.json();
+          const workers = (snapshot.workers || []).filter(
+            (w) => !jobId || w.jobId === jobId);
+          const parts = workers.map((w) => {
+            if (!w.exitIp) return `${w.workerId}: unknown`;
+            const tor = w.exitIp.isTor ? 'Tor ✓' : 'Tor ✗';
+            return `${w.workerId}: ${w.exitIp.exitIp} (${tor})`;
+          });
+          document.getElementById('net-exit-ips').textContent =
+            parts.length ? parts.join('; ') : 'unknown';
+        } catch (_) { /* leave 'unknown' */ }
+      }
+
+      async function refreshSwarmView() {
+        const peerIds = Array.from(connections.keys());
+        document.getElementById('net-swarm-peers').textContent =
+          peerIds.length ? peerIds.map((id) => {
+            const pc = connections.get(id);
+            return `${id} (${pc.connectionState})`;
+          }).join(', ') : 'none';
+
+        const seen = new Set();
+        for (const pc of connections.values()) {
+          let stats;
+          try { stats = await pc.getStats(); } catch (_) { continue; }
+          stats.forEach((report) => {
+            if (report.type === 'local-candidate' &&
+                (report.candidateType === 'srflx' || report.candidateType === 'relay')) {
+              seen.add(`${report.candidateType}:${report.address || report.ip}`);
+            }
+          });
+        }
+        document.getElementById('net-self-candidates').textContent =
+          seen.size ? Array.from(seen).join(', ') : 'unknown';
+      }
+      setInterval(refreshSwarmView, 5000);
 
       form.addEventListener('submit', async (event) => {
         event.preventDefault();
@@ -340,19 +439,12 @@
           // WebRTC / Swarm State
           const myPeerId = `peer-${Math.random().toString(36).substr(2, 9)}`;
           const remotePeers = new Map(); // peerId -> Set of piece indices
-          const connections = new Map(); // peerId -> RTCPeerConnection
+          // `connections` and `authenticatedFetch`/`token` are declared at module
+          // scope above so the Network panel (refreshSwarmView / refreshClientIp /
+          // refreshExitIps) can see the same live objects. Reset to a fresh map
+          // for this job rather than re-declaring.
+          connections = new Map(); // peerId -> RTCPeerConnection
           const dataChannels = new Map(); // peerId -> RTCDataChannel
-
-          const urlParams = new URLSearchParams(window.location.search);
-          const token = urlParams.get('token');
-
-          function authenticatedFetch(url, options = {}) {
-            if (token) {
-              options.headers = options.headers || {};
-              options.headers['Authorization'] = `Bearer ${token}`;
-            }
-            return fetch(url, options);
-          }
 
           async function registerBrowserPeer() {
             try {
@@ -1012,6 +1104,7 @@
       function renderJob(job) {
         activeJobId = job.id || activeJobId;
         const terminal = isTerminal(job.state);
+        refreshExitIps(activeJobId);
 
         state.textContent = job.state;
         jobId.textContent = job.id || 'none';
