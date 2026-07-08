@@ -61,12 +61,19 @@ async fn run_http_server_async(config: BridgeConfig) -> Result<(), String> {
         config.rate_limit_per_minute,
         std::time::Duration::from_secs(60),
     );
+    // Auth minting gets its own bucket so brute-force throttling on /api/auth
+    // never consumes a client's job-creation budget (and vice versa).
+    let auth_rate_limiter = RateLimiter::new(
+        config.rate_limit_per_minute,
+        std::time::Duration::from_secs(60),
+    );
 
     let app_state = AppState {
         manager: manager.clone(),
         auth_secret: config.auth_token.clone(),
         auth_token_ttl: config.auth_token_ttl,
         rate_limiter: rate_limiter.clone(),
+        auth_rate_limiter: auth_rate_limiter.clone(),
         turn_health_addr: config.turn_health_addr,
         require_turn: config.require_turn,
         turn_secret: config.turn_secret.clone(),
@@ -83,10 +90,12 @@ async fn run_http_server_async(config: BridgeConfig) -> Result<(), String> {
     });
 
     let rate_limiter_clone = rate_limiter.clone();
+    let auth_rate_limiter_clone = auth_rate_limiter.clone();
     tokio::spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(60)).await;
             rate_limiter_clone.cleanup();
+            auth_rate_limiter_clone.cleanup();
         }
     });
 
@@ -326,6 +335,7 @@ struct AppState {
     auth_secret: Option<String>,
     auth_token_ttl: std::time::Duration,
     rate_limiter: RateLimiter,
+    auth_rate_limiter: RateLimiter,
     turn_health_addr: Option<SocketAddr>,
     require_turn: bool,
     turn_secret: Option<String>,
@@ -427,7 +437,7 @@ async fn mint_auth_token(
     Json(payload): Json<AuthRequest>,
 ) -> Result<Json<AuthResponse>, ApiError> {
     let (client, _source) = client_ip(&headers, addr, app_state.trust_forwarded_for);
-    if let Err(retry_after) = app_state.rate_limiter.check(client) {
+    if let Err(retry_after) = app_state.auth_rate_limiter.check(client) {
         let mut err = ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "rate limit exceeded".to_string(),
