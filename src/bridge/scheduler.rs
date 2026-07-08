@@ -5,6 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::bridge::exit_ip::ExitIpInfo;
+
 #[derive(Clone, Debug)]
 pub(crate) struct WorkerScheduler {
     inner: Arc<Mutex<SchedulerState>>,
@@ -34,6 +36,7 @@ struct WorkerRecord {
     last_heartbeat_at: u64,
     events: Vec<WorkerEventRecord>,
     commands: Vec<WorkerCommandRecord>,
+    exit_ip: Option<ExitIpInfo>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -109,6 +112,7 @@ impl WorkerScheduler {
             last_heartbeat_at: now,
             events: Vec::new(),
             commands: Vec::new(),
+            exit_ip: None,
         };
         let event_id = state.next_event_id;
         state.next_event_id += 1;
@@ -172,6 +176,13 @@ impl WorkerScheduler {
         });
         worker.last_heartbeat_at = now;
         Ok(())
+    }
+
+    pub(crate) fn set_exit_ip(&self, worker_id: &str, info: ExitIpInfo) {
+        let mut state = self.inner.lock().expect("scheduler mutex poisoned");
+        if let Some(worker) = state.workers.get_mut(worker_id) {
+            worker.exit_ip = Some(info);
+        }
     }
 
     fn mark(
@@ -278,6 +289,10 @@ impl WorkerLease {
             Some(detail.into()),
         );
     }
+
+    pub(crate) fn set_exit_ip(&self, info: crate::bridge::exit_ip::ExitIpInfo) {
+        self.scheduler.set_exit_ip(&self.worker_id, info);
+    }
 }
 
 impl WorkerRecord {
@@ -314,6 +329,7 @@ impl WorkerRecord {
             last_heartbeat_at: self.last_heartbeat_at,
             events: self.events.clone(),
             commands: self.commands.clone(),
+            exit_ip: self.exit_ip.clone(),
         }
     }
 }
@@ -349,6 +365,7 @@ pub(crate) struct WorkerSnapshot {
     pub last_heartbeat_at: u64,
     pub events: Vec<WorkerEventRecord>,
     pub commands: Vec<WorkerCommandRecord>,
+    pub exit_ip: Option<ExitIpInfo>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -504,5 +521,25 @@ mod tests {
             snapshot.workers[0].commands[0].command,
             WorkerCommandKind::SetPriority
         );
+    }
+
+    #[test]
+    fn records_exit_ip_on_worker() {
+        use crate::bridge::exit_ip::ExitIpInfo;
+        let scheduler = WorkerScheduler::new(1);
+        let lease = scheduler
+            .reserve("job1", None, PathBuf::from("/cache/job1"), "tor-socks", "librqbit")
+            .unwrap();
+
+        lease.set_exit_ip(ExitIpInfo {
+            exit_ip: "185.220.101.4".to_string(),
+            is_tor: true,
+            checked_at: 42,
+        });
+
+        let snapshot = scheduler.snapshot();
+        let value = serde_json::to_value(&snapshot.workers[0]).unwrap();
+        assert_eq!(value.get("exitIp").unwrap().get("exitIp").unwrap(), "185.220.101.4");
+        assert_eq!(value.get("exitIp").unwrap().get("isTor").unwrap(), true);
     }
 }
