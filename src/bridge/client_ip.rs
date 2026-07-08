@@ -99,4 +99,12 @@ mod tests {
         assert_eq!(ip, "127.0.0.1".parse::<IpAddr>().unwrap());
         assert_eq!(source, ClientIpSource::Socket);
     }
+
+    #[test]
+    fn trusted_malformed_forwarded_for_uses_x_real_ip() {
+        let h = headers(&[("x-forwarded-for", "not-an-ip"), ("x-real-ip", "198.51.100.9")]);
+        let (ip, source) = client_ip(&h, socket(), true);
+        assert_eq!(ip, "198.51.100.9".parse::<IpAddr>().unwrap());
+        assert_eq!(source, ClientIpSource::XRealIp);
+    }
 }
