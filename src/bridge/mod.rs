@@ -1,5 +1,6 @@
 mod auth;
 mod cache;
+mod client_ip;
 mod config;
 mod egress;
 mod http;

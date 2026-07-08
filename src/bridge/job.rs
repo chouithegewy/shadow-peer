@@ -1634,6 +1634,7 @@ mod tests {
             turn_uris: vec![],
             advanced_browser_peer_mode: false,
             require_cache_encryption: false,
+            trust_forwarded_for: false,
         }
     }
 

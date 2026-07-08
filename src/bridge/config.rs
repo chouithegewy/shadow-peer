@@ -31,6 +31,7 @@ pub struct BridgeConfig {
     pub turn_uris: Vec<String>,
     pub advanced_browser_peer_mode: bool,
     pub require_cache_encryption: bool,
+    pub trust_forwarded_for: bool,
 }
 
 impl BridgeConfig {
@@ -88,6 +89,7 @@ impl BridgeConfig {
                 .unwrap_or_default(),
             advanced_browser_peer_mode: env_flag("BRIDGE_ADVANCED_BROWSER_PEER_MODE"),
             require_cache_encryption: env_flag("BRIDGE_REQUIRE_CACHE_ENCRYPTION"),
+            trust_forwarded_for: env_flag("BRIDGE_TRUST_FORWARDED_FOR"),
         })
     }
 
@@ -282,6 +284,7 @@ mod tests {
             turn_uris: vec![],
             advanced_browser_peer_mode: false,
             require_cache_encryption: false,
+            trust_forwarded_for: false,
         };
 
         assert!(config.validate().is_err());
@@ -443,6 +446,7 @@ mod tests {
             turn_uris: vec![],
             advanced_browser_peer_mode: false,
             require_cache_encryption: false,
+            trust_forwarded_for: false,
         }
     }
 }
