@@ -25,7 +25,6 @@ pub fn sanitize_magnet_for_tor(input: &str) -> Result<SanitizedMagnet, String> {
 
     let mut kept = Vec::new();
     let mut info_hash = None;
-    let mut dropped_udp_trackers = 0usize;
     let mut dropped_unsupported_sources = 0usize;
     let mut tor_compatible_sources = 0usize;
     let mut exact_torrent_source = None;
@@ -44,9 +43,7 @@ pub fn sanitize_magnet_for_tor(input: &str) -> Result<SanitizedMagnet, String> {
                 kept.push(part.to_string());
             }
             "tr" => {
-                if value_lower.starts_with("udp:") {
-                    dropped_udp_trackers += 1;
-                } else if is_http_url(&value_lower) {
+                if is_http_url(&value_lower) || value_lower.starts_with("udp:") {
                     tor_compatible_sources += 1;
                     kept.push(part.to_string());
                 } else {
@@ -91,7 +88,7 @@ pub fn sanitize_magnet_for_tor(input: &str) -> Result<SanitizedMagnet, String> {
 
     if tor_compatible_sources == 0 {
         return Err(
-            "magnet has no Tor-compatible discovery source after sanitization; add an http(s) tracker, x.pe peer, or xs/as/ws web seed"
+            "magnet has no compatible discovery source after sanitization; add an http(s)/udp tracker, x.pe peer, or xs/as/ws web seed"
                 .to_string(),
         );
     }
@@ -104,7 +101,7 @@ pub fn sanitize_magnet_for_tor(input: &str) -> Result<SanitizedMagnet, String> {
         download_source,
         web_seed_base,
         info_hash,
-        dropped_udp_trackers,
+        dropped_udp_trackers: 0,
         dropped_unsupported_sources,
         tor_compatible_sources,
     })
@@ -206,12 +203,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn strips_udp_trackers_and_keeps_http_sources() {
+    fn keeps_udp_trackers_and_http_sources() {
         let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp%3A%2F%2Ftracker.example%3A1337&tr=https%3A%2F%2Ftracker.example%2Fannounce";
 
         let sanitized = sanitize_magnet_for_tor(magnet).unwrap();
 
-        assert_eq!(sanitized.dropped_udp_trackers, 1);
+        assert_eq!(sanitized.dropped_udp_trackers, 0);
         assert_eq!(
             sanitized.info_hash,
             "btih:0123456789abcdef0123456789abcdef01234567"
@@ -221,9 +218,9 @@ mod tests {
                 .magnet
                 .contains("https%3A%2F%2Ftracker.example%2Fannounce")
         );
+        assert!(sanitized.magnet.contains("udp%3A"));
         assert_eq!(sanitized.download_source, sanitized.magnet);
         assert!(sanitized.web_seed_base.is_none());
-        assert!(!sanitized.magnet.contains("udp%3A"));
     }
 
     #[test]
@@ -265,12 +262,12 @@ mod tests {
     }
 
     #[test]
-    fn rejects_magnets_with_only_udp_discovery() {
+    fn accepts_magnets_with_only_udp_discovery() {
         let magnet = "magnet:?xt=urn:btih:0123456789abcdef0123456789abcdef01234567&tr=udp%3A%2F%2Ftracker.example%3A1337";
 
-        let error = sanitize_magnet_for_tor(magnet).unwrap_err();
+        let sanitized = sanitize_magnet_for_tor(magnet).unwrap();
 
-        assert!(error.contains("no Tor-compatible discovery"));
+        assert!(sanitized.magnet.contains("udp%3A"));
     }
 
     #[test]

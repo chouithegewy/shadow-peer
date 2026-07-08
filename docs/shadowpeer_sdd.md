@@ -124,8 +124,9 @@ Responsibilities:
 
 Initial implementation option:
 
-- Use qBittorrent or libtorrent-rasterbar behind a worker adapter.
+- Use qBittorrent behind a worker adapter for the production backend.
 - Continue using `librqbit` for local experimentation where its proxy and feature set are sufficient.
+- Keep libtorrent-rasterbar as a future alternate adapter.
 
 Isolation options:
 
@@ -193,26 +194,33 @@ HTTP API:
 | Method | Path | Purpose |
 | --- | --- | --- |
 | `GET` | `/health` | Coordinator health and dependency status |
+| `GET` | `/metrics` | Prometheus-style bridge metrics |
 | `POST` | `/api/jobs` | Create job from magnet or torrent metadata |
 | `GET` | `/api/jobs` | List authorized jobs |
 | `GET` | `/api/jobs/{job_id}` | Read job state |
 | `DELETE` | `/api/jobs/{job_id}` | Cancel job and schedule cleanup |
 | `GET` | `/api/jobs/{job_id}/metadata` | Fetch sanitized torrent metadata |
 | `GET` | `/api/jobs/{job_id}/pieces` | Fetch piece availability summary |
+| `POST` | `/api/jobs/{job_id}/browser-peers` | Register a browser peer |
 | `POST` | `/api/jobs/{job_id}/pieces/have` | Report verified browser pieces |
+| `GET` | `/api/jobs/{job_id}/events` | Subscribe to job and signaling events |
 | `POST` | `/api/jobs/{job_id}/signal` | Submit WebRTC offer/answer/candidate |
+| `GET` | `/api/workers` | Inspect worker scheduler snapshots |
 | `GET` | `/media/{job_id}` | HTTP range playback for selected media |
 
 Current MVP implements `GET /`, `GET /health`, `POST /api/auth`, `POST /api/jobs`,
 `GET /api/jobs`, `GET /api/jobs/{job_id}`, `DELETE /api/jobs/{job_id}`,
-`GET /api/jobs/{job_id}/metadata`, `GET /api/jobs/{job_id}/pieces`, and
-`GET /media/{job_id}`. `POST /api/jobs` returns `201 Created` on accepted jobs.
+`GET /api/jobs/{job_id}/metadata`, `GET /api/jobs/{job_id}/pieces`,
+`POST /api/jobs/{job_id}/browser-peers`, `POST /api/jobs/{job_id}/pieces/have`,
+`GET /api/jobs/{job_id}/events`, `POST /api/jobs/{job_id}/signal`,
+`GET /api/workers`, worker control endpoints, `GET /metrics`, and `GET /media/{job_id}`.
+`POST /api/jobs` returns `201 Created` on accepted jobs.
 The metadata endpoint exposes sanitized source metadata and can expose acquired torrent
 name, piece length, piece hashes, and files after worker completion. The pieces endpoint
-reports media-level worker availability until per-piece ownership maps are wired into the
-coordinator store. `POST /api/auth` is a local bridge helper for shared-secret token minting.
-The draft `POST /api/jobs/{job_id}/pieces/have` and `POST /api/jobs/{job_id}/signal`
-endpoints are not implemented.
+reports media-level worker availability and browser peer records; durable per-piece ownership
+maps are still future work. `POST /api/auth` is a local bridge helper for shared-secret
+token minting. The signaling endpoints are bridge control-plane endpoints; full browser
+relay-only ICE and DataChannel exchange remain future work.
 
 ## 7. Data Model Draft
 
@@ -405,8 +413,9 @@ Current implementation status:
   and endpoint-scoped rate limiting are not implemented.
 - TURN credential mint/verify logic exists in `src/overlay/turn.rs`, but no credential endpoint
   or deployed relay is integrated.
-- Logs are in-memory job strings and do not include ICE candidates because signaling is absent;
-  production structured logging and scrubbers are not implemented.
+- Signaling endpoints exist for the local bridge path. Job logs are scrubbed before storage,
+  including magnets, ICE candidates and credentials, TURN URIs, and common secret assignments.
+  A production structured log sink is still future work.
 
 Failure behavior:
 
@@ -459,17 +468,20 @@ Phase 2 - Coordinator extraction:
 Current status: mostly complete for the local bridge baseline. Modules are split, token auth and
 rate-limit helpers exist, job/status/cancel APIs are present, and acquired torrent metadata can be
 returned. Remaining M2 work is durable job/metadata/piece state so active coordinator state survives
-restart. Worker fleet scheduling and heartbeats are deferred to M5.
+restart. M5 now provides in-process worker scheduling and heartbeat snapshots; durable remote fleet
+state remains future work.
 
 Phase 3 - Worker adapter:
 
 - Introduce a worker trait or service boundary.
-- Add qBittorrent/libtorrent-rasterbar adapter.
+- Add a qBittorrent worker adapter and keep libtorrent-rasterbar as a future adapter.
 - Add worker heartbeat and progress events.
 - Add egress policy checks.
 
-Current status: partial. The trait boundary exists around `librqbit`; alternate adapters,
-heartbeats, progress events, worker fleet IDs, and egress policy checks are not implemented.
+Current status: implemented for in-process production use. The trait boundary supports `librqbit`
+and qBittorrent, worker IDs and snapshots track state/heartbeats/events, worker control commands
+cover health check, cleanup, and priority, and workers fail closed on configured egress policy
+checks. `libtorrent-rasterbar` remains unconfigured in this build.
 
 Phase 4 - Browser verified cache:
 
@@ -489,8 +501,8 @@ Phase 5 - Private swarm:
 - Connect piece availability maps to browser scheduling.
 
 Current status: pure core only. TURN credential minting, protocol validation, and peer scoring
-exist in `src/overlay/`; HTTP credential issuance, WebRTC signaling, DataChannels, and scheduler
-wiring are not implemented.
+exist in `src/overlay/`; bridge HTTP/SSE signaling endpoints exist, while HTTP credential
+issuance, browser relay-only ICE, DataChannels, and scheduler wiring are not implemented.
 
 Phase 6 - Media pipeline:
 
@@ -506,9 +518,13 @@ Phase 7 - Hardened deployment:
 - Add cache encryption at rest for sensitive deployments.
 - Add production observability and cleanup automation.
 
-Current status: partial test harness only. Network namespace Tor scripts exist under `tests/live/`,
-but hardened worker profiles, runtime kill-switch enforcement, observability, and cleanup automation
-are not integrated into the bridge. Cache encryption at rest is not implemented.
+Current status: implemented for the in-process bridge plus Linux netns harness path.
+`BRIDGE_EGRESS_PROFILE=tor-socks-netns` is designed for workloads launched through
+`tests/live/netns_tor.sh`; worker start fails if a default route is still visible. `/health`
+includes egress, TURN, worker capacity, and rate-limit status, and `/metrics` exposes text
+metrics for production scraping. Cache directories and source files are private-permission by
+default. Real encrypted cache storage, VM/Whonix launch profiles, and VPN/Tor-to-VPN worker
+orchestration remain deployment work.
 
 ## 14. Test Strategy
 
@@ -538,11 +554,10 @@ Security tests:
 
 Current verification note:
 
-- `cargo test --lib --all-features`, `cargo test --test free_torrents_sanitize --all-features`,
-  and `cargo test --bin bridge --all-features` pass.
-- `cargo test --all-features` passes when a local SOCKS listener is available on the address
-  expected by the M2 e2e test. A clean invocation without that listener currently fails at bridge
-  startup; the e2e harness should start its own stub listener or be marked environment-gated.
+- `cargo test --all-features`, `cargo build --release --all-features`, and
+  `bash tests/live/netns_tor_offline_test.sh` pass.
+- Browser and live Tor smoke tests remain environment-gated because they require local
+  Chrome/socket, Tor, and network prerequisites.
 
 ## 15. Design Risks
 

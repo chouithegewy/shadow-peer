@@ -1,5 +1,5 @@
 use std::collections::{HashMap, HashSet};
-use std::fs;
+use std::env;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 use serde_json;
 
+use super::cache::{create_private_dir, write_private_file};
 use super::config::BridgeConfig;
 use super::egress::{EgressPolicy, EgressStatus, scrub_event};
 use super::magnet::sanitize_magnet_for_tor;
@@ -21,6 +22,45 @@ use crate::overlay::job::JobState;
 static JOB_COUNTER: AtomicU64 = AtomicU64::new(0);
 const MAX_PEER_ID_BYTES: usize = 128;
 const MAX_HAVE_PIECES_PER_REPORT: usize = 4096;
+
+fn insert_mock_job(jobs: &mut HashMap<String, Job>) {
+    let mock_metadata = JobTorrentMetadata {
+        name: "mock_video.mp4".to_string(),
+        piece_length: 1024,
+        piece_hashes: vec![
+            "376f19001dc171e2eb9c56962ca32478caaa7e39".to_string(),
+            "4d48270227c93709b861270721fa459eaaa1ec30".to_string(),
+        ],
+        files: vec![crate::bridge::worker::FileInfo {
+            path: "mock_video.mp4".to_string(),
+            length: 2048,
+        }],
+    };
+    let now = now_secs();
+    let mock_job = Job {
+        id: "mock-job-999".to_string(),
+        info_hash: "mock-info-hash-999".to_string(),
+        sanitized_magnet: "magnet:?xt=urn:btih:mock...".to_string(),
+        download_source: "magnet:?xt=urn:btih:mock...".to_string(),
+        web_seed_base: None,
+        state: JobState::Downloading,
+        dropped_udp_trackers: 0,
+        dropped_unsupported_sources: 0,
+        tor_compatible_sources: 1,
+        video_path: None,
+        error: None,
+        log: Vec::new(),
+        cancel_flag: Arc::new(AtomicBool::new(false)),
+        created_at: now,
+        expires_at: now.saturating_add(86400),
+        torrent_metadata: Some(mock_metadata),
+        browser_peers: HashMap::new(),
+        worker_ids: Vec::new(),
+        next_browser_shadow_sequence: 0,
+        sse_clients: Vec::new(),
+    };
+    jobs.insert("mock-job-999".to_string(), mock_job);
+}
 
 #[derive(Clone)]
 pub(crate) struct JobManager {
@@ -40,41 +80,9 @@ impl JobManager {
     fn with_worker(config: BridgeConfig, worker: Arc<dyn ShadowPeerWorker>) -> Self {
         let mut jobs = HashMap::new();
 
-        let mock_metadata = JobTorrentMetadata {
-            name: "mock_video.mp4".to_string(),
-            piece_length: 1024,
-            piece_hashes: vec![
-                "376f19001dc171e2eb9c56962ca32478caaa7e39".to_string(),
-                "4d48270227c93709b861270721fa459eaaa1ec30".to_string(),
-            ],
-            files: vec![crate::bridge::worker::FileInfo {
-                path: "mock_video.mp4".to_string(),
-                length: 2048,
-            }],
-        };
-        let mock_job = Job {
-            id: "mock-job-999".to_string(),
-            info_hash: "mock-info-hash-999".to_string(),
-            sanitized_magnet: "magnet:?xt=urn:btih:mock...".to_string(),
-            download_source: "magnet:?xt=urn:btih:mock...".to_string(),
-            web_seed_base: None,
-            state: JobState::Downloading,
-            dropped_udp_trackers: 0,
-            dropped_unsupported_sources: 0,
-            tor_compatible_sources: 1,
-            video_path: None,
-            error: None,
-            log: Vec::new(),
-            cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
-            created_at: now_secs(),
-            expires_at: now_secs() + 86400,
-            torrent_metadata: Some(mock_metadata),
-            browser_peers: HashMap::new(),
-            worker_ids: Vec::new(),
-            next_browser_shadow_sequence: 0,
-            sse_clients: Vec::new(),
-        };
-        jobs.insert("mock-job-999".to_string(), mock_job);
+        if env::var_os("BRIDGE_SEED_MOCK_JOB").is_some() {
+            insert_mock_job(&mut jobs);
+        }
 
         Self {
             scheduler: WorkerScheduler::new(config.max_workers),
@@ -94,10 +102,10 @@ impl JobManager {
         let sanitized = sanitize_magnet_for_tor(source)?;
         let id = new_job_id();
         let dir = self.config.cache_dir.join(&id);
-        fs::create_dir_all(&dir).map_err(|error| {
+        create_private_dir(&dir).map_err(|error| {
             format!("failed to create job cache dir {}: {error}", dir.display())
         })?;
-        fs::write(dir.join("source.magnet"), &sanitized.magnet)
+        write_private_file(&dir.join("source.magnet"), &sanitized.magnet)
             .map_err(|error| format!("failed to write sanitized magnet: {error}"))?;
 
         let now = now_secs();
@@ -141,7 +149,7 @@ impl JobManager {
         let mut last_capacity_error = None;
         for replica_index in 0..self.config.shadow_peers_per_job {
             let worker_dir = dir.join(format!("worker-{replica_index}"));
-            fs::create_dir_all(&worker_dir).map_err(|error| {
+            create_private_dir(&worker_dir).map_err(|error| {
                 format!(
                     "failed to create worker cache dir {}: {error}",
                     worker_dir.display()
@@ -358,7 +366,7 @@ impl JobManager {
                     .cache_dir
                     .join(&job.id)
                     .join(format!("browser-peer-{sequence}"));
-                fs::create_dir_all(&worker_dir).map_err(|error| {
+                create_private_dir(&worker_dir).map_err(|error| {
                     JobManagerError::Conflict(format!(
                         "failed to create browser worker cache dir {}: {error}",
                         worker_dir.display()
@@ -460,6 +468,17 @@ impl JobManager {
             res
         })
         .ok_or(JobManagerError::NotFound)?
+    }
+
+    pub fn browser_peer_registered(
+        &self,
+        id: &str,
+        peer_id: &str,
+    ) -> Result<bool, JobManagerError> {
+        let peer_id = validate_peer_id(peer_id)?;
+        let jobs = self.jobs.lock().expect("job mutex poisoned");
+        let job = jobs.get(id).ok_or(JobManagerError::NotFound)?;
+        Ok(job.browser_peers.contains_key(&peer_id))
     }
 
     pub fn reap_expired(&self) -> usize {
@@ -614,7 +633,7 @@ impl Job {
             media_path: self
                 .video_path
                 .as_ref()
-                .map(|_| format!("/media/{}", self.id)),
+                .map(|_| format!("/media/{}/stream", self.id)),
             error: self.error.clone(),
             log: self.log.clone(),
             created_at: self.created_at,
@@ -642,7 +661,9 @@ impl Job {
             .torrent_metadata
             .as_ref()
             .map_or(0, |metadata| metadata.piece_hashes.len());
-        let worker_verified = self.video_path.is_some() && self.state == JobState::Ready;
+        let worker_verified = self.video_path.is_some()
+            && self.state == JobState::Ready
+            && !crate::bridge::torrent::has_active_session(&self.id);
         let mut pieces = Vec::with_capacity(piece_count);
         for index in 0..piece_count {
             let piece_index = index as u32;
@@ -666,7 +687,7 @@ impl Job {
             media_path: self
                 .video_path
                 .as_ref()
-                .map(|_| format!("/media/{}", self.id)),
+                .map(|_| format!("/media/{}/stream", self.id)),
             browser_peer_count: self.browser_peers.len(),
             pieces,
         }
@@ -1202,7 +1223,7 @@ mod tests {
     }
 
     #[test]
-    fn metadata_exposes_the_sanitized_source_not_the_raw_udp_tracker() {
+    fn metadata_exposes_the_sanitized_source_and_keeps_udp_tracker() {
         let manager = JobManager::with_worker(test_config(), Arc::new(ImmediateWorker));
 
         let job = manager.start_job(TEST_MAGNET).unwrap();
@@ -1212,14 +1233,14 @@ mod tests {
             metadata.info_hash,
             "btih:0123456789abcdef0123456789abcdef01234567"
         );
-        assert_eq!(metadata.dropped_udp_trackers, 1);
-        assert_eq!(metadata.tor_compatible_sources, 1);
+        assert_eq!(metadata.dropped_udp_trackers, 0);
+        assert_eq!(metadata.tor_compatible_sources, 2);
         assert!(
             metadata
                 .sanitized_magnet
                 .contains("https%3A%2F%2Ftracker.example")
         );
-        assert!(!metadata.sanitized_magnet.contains("udp%3A"));
+        assert!(metadata.sanitized_magnet.contains("udp%3A"));
         assert!(!metadata.torrent_metadata_available);
     }
 
@@ -1607,6 +1628,10 @@ mod tests {
             qbittorrent_password: None,
             egress_profile: "tor-socks".to_string(),
             enforce_egress_policy: false,
+            turn_health_addr: None,
+            require_turn: false,
+            turn_secret: None,
+            turn_uris: vec![],
             advanced_browser_peer_mode: false,
             require_cache_encryption: false,
         }

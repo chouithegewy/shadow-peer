@@ -198,7 +198,7 @@ Manages the Arti SOCKS egress proxy lifecycle.
 
 ### 4.5 `src/bridge/magnet.rs` (246 lines)
 
-Tor-compatible magnet link sanitization. **Most heavily tested module** (6 unit tests).
+Bridge-compatible magnet link sanitization. **Most heavily tested module** (6 unit tests).
 
 **`SanitizedMagnet` struct:**
 
@@ -206,7 +206,7 @@ Tor-compatible magnet link sanitization. **Most heavily tested module** (6 unit 
 |-------|------|-------------|
 | `magnet` | `String` | Reconstructed sanitized magnet URI |
 | `info_hash` | `String` | Extracted `btih:` or `btmh:` hash |
-| `dropped_udp_trackers` | `usize` | Count of stripped UDP trackers |
+| `dropped_udp_trackers` | `usize` | Count of stripped UDP trackers; currently always zero because UDP trackers are retained by policy |
 | `dropped_unsupported_sources` | `usize` | Count of stripped non-HTTP sources |
 | `tor_compatible_sources` | `usize` | Count of remaining usable sources |
 
@@ -216,14 +216,14 @@ Tor-compatible magnet link sanitization. **Most heavily tested module** (6 unit 
 3. `xt` parameter must be `urn:btih:<hash>` or `urn:btmh:<multihash>`
 4. btih: 40-char hex OR 32-char base32
 5. btmh: prefix `1220` + 64 hex chars (SHA-256 multihash)
-6. `tr` (tracker): UDP trackers → **dropped**; HTTP(S) → kept
+6. `tr` (tracker): UDP and HTTP(S) trackers are kept; unsupported tracker schemes are dropped
 7. `xs`, `as`, `ws` (sources/seeds): HTTP(S) → kept; others → dropped
 8. `x.pe` (peer hints): kept if non-empty
-9. Rejects if zero Tor-compatible sources remain after sanitization
+9. Rejects if zero bridge-compatible sources remain after sanitization
 
 **Includes:** Custom `percent_decode_lossy()` and `hex_value()` implementations (no external dependency).
 
-**Tests:** 6 tests covering: UDP tracker stripping, base32 btih, v2 btmh, UDP-only rejection, missing xt rejection, invalid btih rejection.
+**Tests:** 6 tests covering: UDP tracker retention, base32 btih, v2 btmh, UDP-only acceptance, missing xt rejection, invalid btih rejection.
 
 ### 4.6 `src/bridge/job.rs` (226 lines)
 
@@ -457,7 +457,7 @@ magnet:?xt=urn:btih:<SHA1-hash>&dn=<name>&tr=<tracker>&xs=<source>&ws=<webseed>&
 |-----------|------|---------|----------------|
 | `xt` | Exact Topic | Content identifier (required) | N/A |
 | `dn` | Display Name | Human-readable name | N/A |
-| `tr` | Tracker | Peer discovery | HTTP(S) yes, UDP **no** |
+| `tr` | Tracker | Peer discovery | HTTP(S) yes, UDP yes |
 | `xs` | Exact Source | Direct download URL | HTTP(S) yes |
 | `as` | Acceptable Source | Alternative download URL | HTTP(S) yes |
 | `ws` | Web Seed | HTTP-based piece download | HTTP(S) yes |
@@ -529,8 +529,8 @@ Events: `worker_ready`, `metadata_acquired`, `piece_verified`, `file_ready`, `pr
 | **M2** | Coordinator baseline (auth, job APIs, metadata persistence, worker lifecycle) | ⚠️ Partial (basic job APIs; auth and persistence not wired) |
 | **M3** | Browser verified cache (OPFS/IndexedDB, client-side piece hash verification) | Not started |
 | **M4** | Private browser swarm (TURN-only WebRTC, piece exchange, sender scoring) | Not started |
-| **M5** | Shadow peer scaling (multiple workers per job, per-browser mode) | Not started |
-| **M6** | Hardened egress (network namespaces/VMs/Whonix, kill switch, scrubbed logs) | Not started |
+| **M5** | Shadow peer scaling (multiple workers per job, per-browser mode) | ✅ In-process production control plane implemented |
+| **M6** | Hardened egress (network namespaces/VMs/Whonix, kill switch, scrubbed logs) | ⚠️ In-process netns/ops hardening implemented; VM/VPN/encrypted cache remain deployment work |
 
 ---
 
@@ -539,7 +539,7 @@ Events: `worker_ready`, `metadata_acquired`, `piece_verified`, `file_ready`, `pr
 | Module | Tests | What They Cover |
 |--------|-------|-----------------|
 | `config.rs` | 1 | Rejects remote bind without override |
-| `magnet.rs` | 6 | UDP stripping, base32 btih, v2 btmh, UDP-only rejection, missing xt, invalid btih |
+| `magnet.rs` | 6 | UDP retention, base32 btih, v2 btmh, UDP-only acceptance, missing xt, invalid btih |
 | `media.rs` | 1 | Byte range parsing (explicit, suffix, open-ended, out-of-range) |
 | `torrent.rs` | 1 | Video extension recognition (case-insensitive) |
 | `util.rs` | 1 | JSON escape for control chars and quotes |

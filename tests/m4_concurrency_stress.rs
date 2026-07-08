@@ -52,6 +52,7 @@ async fn m4_concurrency_stress_test() {
         .env("BRIDGE_AUTH_TOKEN", "secret_m4_stress")
         .env("BRIDGE_RATE_LIMIT", "1000") // high rate limit for stress test
         .env("BRIDGE_SKIP_ARTI_START", "1")
+        .env("BRIDGE_SEED_MOCK_JOB", "1")
         .env("ARTI_SOCKS_ADDR", &socks_addr)
         .env("BRIDGE_DISABLE_EGRESS_CHECK", "1")
         .stdout(Stdio::piped())

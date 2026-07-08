@@ -318,15 +318,6 @@ async function run() {
   await cdpB.send("Page.navigate", { url: `${baseUrl}/` });
   await sleep(1500);
 
-  console.log("Injecting TURN configuration...");
-  const turnConfigExpr = `
-    window.__testTurnConfig = {
-      uris: "turn:127.0.0.1:3478?transport=udp",
-      secret: "shared-turn-secret-123"
-    };
-  `;
-  await cdpA.send("Runtime.evaluate", { expression: turnConfigExpr });
-  await cdpB.send("Runtime.evaluate", { expression: turnConfigExpr });
   await cdpA.send("Runtime.evaluate", { expression: "window.__keepSwarmActive = true;" });
 
   console.log("Submitting magnet on Peer A...");

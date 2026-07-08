@@ -6,9 +6,12 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread;
 use std::time::Duration;
 
-use librqbit::{AddTorrent, AddTorrentOptions, Session, SessionOptions, TorrentMetaV1Owned};
+use librqbit::{
+    AddTorrent, AddTorrentOptions, Session, SessionOptions, TorrentMetaV1Info, TorrentMetaV1Owned,
+};
 use reqwest::Url;
 use tokio::fs::File;
 use tokio::io::AsyncWriteExt;
@@ -20,127 +23,151 @@ use crate::overlay::sha1::sha1;
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "m4v", "mov", "mkv", "ogv"];
 const VIDEO_ONLY_REGEX: &str = r"(?i)\.(mp4|webm|m4v|mov|mkv|ogv)$";
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+pub struct ActiveSession {
+    pub torrent: Arc<librqbit::ManagedTorrent>,
+    pub video_file_id: usize,
+}
+
+pub static ACTIVE_SESSIONS: OnceLock<Mutex<HashMap<String, ActiveSession>>> = OnceLock::new();
+
+pub fn get_sessions() -> &'static Mutex<HashMap<String, ActiveSession>> {
+    ACTIVE_SESSIONS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) fn has_active_session(job_id: &str) -> bool {
+    get_sessions()
+        .lock()
+        .map(|sessions| sessions.contains_key(job_id))
+        .unwrap_or(false)
+}
+
 pub(crate) fn download_with_rqbit(
+    job_id: &str,
     source: &str,
     dir: &Path,
     socks_addr: SocketAddr,
     timeout: Duration,
     cancel_flag: Arc<AtomicBool>,
 ) -> Result<crate::bridge::job::JobTorrentMetadata, String> {
-    let runtime = TokioRuntimeBuilder::new_current_thread()
+    let runtime = TokioRuntimeBuilder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| format!("failed to create tokio runtime: {error}"))?;
     let source = source.to_string();
     let output_dir = dir.to_path_buf();
     let proxy_url = socks_proxy_url(socks_addr);
+    let job_id_str = job_id.to_string();
 
-    runtime.block_on(async move {
-        let session_options = SessionOptions {
-            disable_dht: true,
-            disable_dht_persistence: true,
-            listen_port_range: None,
-            enable_upnp_port_forwarding: false,
-            socks_proxy_url: Some(proxy_url),
-            ..Default::default()
-        };
+    let (metadata, session, torrent, video_file_id) = runtime.block_on(async move {
+        time::timeout(timeout, async move {
+            let session_options = SessionOptions {
+                disable_dht: true,
+                disable_dht_persistence: true,
+                listen_port_range: None,
+                enable_upnp_port_forwarding: false,
+                socks_proxy_url: Some(proxy_url),
+                ..Default::default()
+            };
 
-        let session = Session::new_with_opts(output_dir.clone(), session_options)
-            .await
-            .map_err(|error| format!("failed to create rqbit session: {error:#}"))?;
-
-        let torrent_options = AddTorrentOptions {
-            only_files_regex: Some(VIDEO_ONLY_REGEX.to_string()),
-            overwrite: true,
-            output_folder: Some(output_dir.display().to_string()),
-            ..Default::default()
-        };
-
-        let response = session
-            .add_torrent(AddTorrent::from_url(&source), Some(torrent_options))
-            .await
-            .map_err(|error| format!("failed to add torrent: {error:#}"))?;
-
-        let torrent = response
-            .into_handle()
-            .ok_or_else(|| "rqbit did not return a managed torrent handle".to_string())?;
-
-        let result = time::timeout(timeout, async {
-            torrent
-                .wait_until_initialized()
+            let session = Session::new_with_opts(output_dir.clone(), session_options)
                 .await
-                .map_err(|error| format!("torrent did not initialize: {error:#}"))?;
+                .map_err(|error| format!("failed to create rqbit session: {error:#}"))?;
 
-            tokio::select! {
-                res = torrent.wait_until_completed() => {
-                    res.map_err(|error| format!("torrent did not complete: {error:#}"))?;
-                }
-                _ = async {
-                    loop {
-                        if cancel_flag.load(Ordering::Relaxed) {
-                            break;
-                        }
-                        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    }
-                } => {
-                    return Err("download canceled".to_string());
-                }
-            }
+            let torrent_options = AddTorrentOptions {
+                only_files_regex: Some(VIDEO_ONLY_REGEX.to_string()),
+                overwrite: true,
+                output_folder: Some(output_dir.display().to_string()),
+                ..Default::default()
+            };
 
-            torrent
-                .with_metadata(|m| {
-                    let piece_hashes = m
-                        .info
-                        .pieces
-                        .as_ref()
-                        .chunks_exact(20)
-                        .map(|c| c.iter().map(|b| format!("{:02x}", b)).collect::<String>())
-                        .collect();
+            let response = session
+                .add_torrent(AddTorrent::from_url(&source), Some(torrent_options))
+                .await
+                .map_err(|error| format!("failed to add torrent: {error:#}"))?;
 
-                    let files = m
-                        .info
-                        .files
-                        .as_ref()
-                        .map(|fs| {
-                            fs.iter()
-                                .map(|f| crate::bridge::worker::FileInfo {
-                                    path: f
-                                        .path
-                                        .iter()
-                                        .map(|p| String::from_utf8_lossy(p).into_owned())
-                                        .collect::<Vec<_>>()
-                                        .join("/"),
-                                    length: f.length,
-                                })
-                                .collect()
-                        })
-                        .unwrap_or_else(|| {
-                            vec![crate::bridge::worker::FileInfo {
-                                path: m.name.clone().unwrap_or_default(),
-                                length: m.info.length.unwrap_or_default(),
-                            }]
-                        });
+            let torrent = response
+                .into_handle()
+                .ok_or_else(|| "rqbit did not return a managed torrent handle".to_string())?;
 
-                    Ok(crate::bridge::job::JobTorrentMetadata {
-                        name: m.name.clone().unwrap_or_default(),
-                        piece_length: m.info.piece_length,
-                        piece_hashes,
-                        files,
-                    })
-                })
-                .map_err(|e| format!("failed to read metadata: {e:#}"))?
+            let metadata = torrent
+                .with_metadata(|m| job_torrent_metadata_from_rqbit(&m.info, m.name.as_deref()))
+                .map_err(|e| format!("failed to read metadata: {e:#}"))??;
+
+            let video_file_id = torrent
+                .with_metadata(|m| Ok::<usize, String>(video_file_index_from_rqbit(&m.info)))
+                .map_err(|e| format!("failed to find video file index: {e:#}"))??;
+
+            Ok::<
+                (
+                    crate::bridge::job::JobTorrentMetadata,
+                    Arc<librqbit::Session>,
+                    Arc<librqbit::ManagedTorrent>,
+                    usize,
+                ),
+                String,
+            >((metadata, session, torrent, video_file_id))
         })
         .await
         .map_err(|_| {
             format!(
-                "torrent did not complete within {} seconds",
+                "torrent did not initialize within {} seconds",
                 timeout.as_secs()
             )
-        })?;
+        })?
+    })?;
 
-        session.stop().await;
-        result
-    })
+    if let Ok(mut sessions) = get_sessions().lock() {
+        sessions.insert(
+            job_id_str.clone(),
+            ActiveSession {
+                torrent: torrent.clone(),
+                video_file_id,
+            },
+        );
+    }
+
+    thread::spawn(move || {
+        let job_id_for_cleanup = job_id_str;
+        let job_id_for_log = job_id_for_cleanup.clone();
+        runtime.block_on(async move {
+            let completion = async {
+                tokio::select! {
+                    res = torrent.wait_until_completed() => {
+                        res.map_err(|error| format!("torrent did not complete: {error:#}"))
+                    }
+                    _ = async {
+                        loop {
+                            if cancel_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                        }
+                    } => {
+                        Err("download canceled".to_string())
+                    }
+                }
+            };
+            let result = time::timeout(timeout, completion)
+                .await
+                .unwrap_or_else(|_| Err("download timed out".to_string()));
+
+            if let Err(error) = result {
+                println!("Background download for job {job_id_for_log} finished: {error}");
+            } else {
+                println!("Background download for job {job_id_for_log} completed");
+            }
+
+            session.stop().await;
+        });
+        if let Ok(mut sessions) = get_sessions().lock() {
+            sessions.remove(&job_id_for_cleanup);
+        }
+    });
+
+    Ok(metadata)
 }
 
 pub(crate) fn download_with_webseed(
@@ -229,6 +256,14 @@ async fn download_with_webseed_async(
             is_multi_file.then_some(&torrent_name),
             &file.path,
         )?;
+        if !file.path.components().all(|component| {
+            matches!(component, std::path::Component::Normal(_))
+        }) {
+            return Err(format!(
+                "refusing to write torrent file with unsafe path {}",
+                file.path.display()
+            ));
+        }
         let destination = dir.join(&file.path);
         if let Some(parent) = destination.parent() {
             tokio::fs::create_dir_all(parent)
@@ -332,6 +367,17 @@ pub(crate) fn find_video_file(dir: &Path) -> Option<PathBuf> {
     None
 }
 
+pub(crate) fn video_path_from_metadata(
+    dir: &Path,
+    metadata: &crate::bridge::job::JobTorrentMetadata,
+) -> Option<PathBuf> {
+    metadata
+        .files
+        .iter()
+        .find(|file| is_video_path(Path::new(&file.path)))
+        .map(|file| dir.join(&file.path))
+}
+
 fn is_video_path(path: &Path) -> bool {
     path.extension()
         .and_then(|extension| extension.to_str())
@@ -340,6 +386,65 @@ fn is_video_path(path: &Path) -> bool {
             VIDEO_EXTENSIONS.contains(&extension.as_str())
         })
         .unwrap_or(false)
+}
+
+fn job_torrent_metadata_from_rqbit<ByteBuf: AsRef<[u8]>>(
+    info: &TorrentMetaV1Info<ByteBuf>,
+    name: Option<&str>,
+) -> Result<crate::bridge::job::JobTorrentMetadata, String> {
+    let piece_hashes = info
+        .pieces
+        .as_ref()
+        .chunks_exact(20)
+        .map(|c| c.iter().map(|b| format!("{:02x}", b)).collect::<String>())
+        .collect();
+
+    let files = info
+        .files
+        .as_ref()
+        .map(|fs| {
+            fs.iter()
+                .map(|f| crate::bridge::worker::FileInfo {
+                    path: f
+                        .path
+                        .iter()
+                        .map(|p| String::from_utf8_lossy(p.as_ref()).into_owned())
+                        .collect::<Vec<_>>()
+                        .join("/"),
+                    length: f.length,
+                })
+                .collect()
+        })
+        .unwrap_or_else(|| {
+            vec![crate::bridge::worker::FileInfo {
+                path: name.unwrap_or_default().to_string(),
+                length: info.length.unwrap_or_default(),
+            }]
+        });
+
+    Ok(crate::bridge::job::JobTorrentMetadata {
+        name: name.unwrap_or_default().to_string(),
+        piece_length: info.piece_length,
+        piece_hashes,
+        files,
+    })
+}
+
+fn video_file_index_from_rqbit<ByteBuf: AsRef<[u8]>>(info: &TorrentMetaV1Info<ByteBuf>) -> usize {
+    info.files
+        .as_ref()
+        .and_then(|fs| {
+            fs.iter().position(|f| {
+                let path = f
+                    .path
+                    .iter()
+                    .map(|p| String::from_utf8_lossy(p.as_ref()).into_owned())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                is_video_path(Path::new(&path))
+            })
+        })
+        .unwrap_or(0)
 }
 
 #[derive(Clone, Debug)]
@@ -538,5 +643,54 @@ mod tests {
         let mut verifier = PieceStreamVerifier::new(4, &expected).unwrap();
 
         assert!(verifier.push(b"abce").unwrap_err().contains("failed SHA-1"));
+    }
+
+    #[test]
+    fn rqbit_metadata_conversion_keeps_piece_hashes_and_files() {
+        let metadata = TorrentMetaV1Owned {
+            announce: None,
+            announce_list: vec![],
+            info: TorrentMetaV1Info {
+                name: Some("sample.mp4".as_bytes().into()),
+                pieces: {
+                    let mut pieces = Vec::new();
+                    pieces.extend_from_slice(&sha1(b"piece-0"));
+                    pieces.extend_from_slice(&sha1(b"piece-1"));
+                    pieces.into()
+                },
+                piece_length: 1024,
+                length: Some(2048),
+                md5sum: None,
+                files: None,
+                attr: None,
+                sha1: None,
+                symlink_path: None,
+                private: false,
+            },
+            comment: None,
+            created_by: None,
+            encoding: None,
+            publisher: None,
+            publisher_url: None,
+            creation_date: None,
+            info_hash: Default::default(),
+        };
+
+        let job_metadata = job_torrent_metadata_from_rqbit(
+            &metadata.info,
+            metadata
+                .info
+                .name
+                .as_ref()
+                .and_then(|n| std::str::from_utf8(n.as_ref()).ok()),
+        )
+        .unwrap();
+
+        assert_eq!(job_metadata.name, "sample.mp4");
+        assert_eq!(job_metadata.piece_length, 1024);
+        assert_eq!(job_metadata.files.len(), 1);
+        assert_eq!(job_metadata.files[0].path, "sample.mp4");
+        assert_eq!(job_metadata.files[0].length, 2048);
+        assert_eq!(job_metadata.piece_hashes.len(), 2);
     }
 }

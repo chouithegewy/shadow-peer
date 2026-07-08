@@ -25,6 +25,10 @@ pub struct BridgeConfig {
     pub qbittorrent_password: Option<String>,
     pub egress_profile: String,
     pub enforce_egress_policy: bool,
+    pub turn_health_addr: Option<SocketAddr>,
+    pub require_turn: bool,
+    pub turn_secret: Option<String>,
+    pub turn_uris: Vec<String>,
     pub advanced_browser_peer_mode: bool,
     pub require_cache_encryption: bool,
 }
@@ -72,6 +76,16 @@ impl BridgeConfig {
             egress_profile: env::var("BRIDGE_EGRESS_PROFILE")
                 .unwrap_or_else(|_| "tor-socks".to_string()),
             enforce_egress_policy: !env_flag("BRIDGE_DISABLE_EGRESS_CHECK"),
+            turn_health_addr: env_optional_socket("BRIDGE_TURN_HEALTH_ADDR")?,
+            require_turn: env_flag("BRIDGE_REQUIRE_TURN"),
+            turn_secret: env::var("BRIDGE_TURN_SECRET")
+                .ok()
+                .filter(|s| !s.is_empty()),
+            turn_uris: env::var("BRIDGE_TURN_URIS")
+                .ok()
+                .filter(|s| !s.is_empty())
+                .map(|s| s.split(',').map(|s| s.trim().to_string()).collect())
+                .unwrap_or_default(),
             advanced_browser_peer_mode: env_flag("BRIDGE_ADVANCED_BROWSER_PEER_MODE"),
             require_cache_encryption: env_flag("BRIDGE_REQUIRE_CACHE_ENCRYPTION"),
         })
@@ -81,6 +95,13 @@ impl BridgeConfig {
         if !self.bind.ip().is_loopback() && !self.allow_remote_bind {
             return Err(format!(
                 "refusing to bind {0}; use BRIDGE_BIND=127.0.0.1:PORT or set BRIDGE_ALLOW_REMOTE=1 intentionally",
+                self.bind
+            ));
+        }
+
+        if !self.bind.ip().is_loopback() && self.auth_token.is_none() {
+            return Err(format!(
+                "refusing to bind non-loopback address {0} without BRIDGE_AUTH_TOKEN set; the API would be exposed unauthenticated",
                 self.bind
             ));
         }
@@ -107,21 +128,47 @@ impl BridgeConfig {
             ));
         }
 
-        if !matches!(
-            self.worker_backend.as_str(),
-            "librqbit" | "qbittorrent" | "libtorrent-rasterbar"
-        ) {
+        if !matches!(self.worker_backend.as_str(), "librqbit" | "qbittorrent") {
             return Err(format!(
-                "unsupported BRIDGE_WORKER_BACKEND {}; expected librqbit, qbittorrent, or libtorrent-rasterbar",
+                "unsupported BRIDGE_WORKER_BACKEND {}; expected librqbit or qbittorrent",
                 self.worker_backend
             ));
         }
 
-        if self.egress_profile != "tor-socks" {
+        if self.worker_backend == "qbittorrent" {
+            let url = self.qbittorrent_url.as_deref().ok_or_else(|| {
+                "QBITTORRENT_URL is required when BRIDGE_WORKER_BACKEND=qbittorrent".to_string()
+            })?;
+            let lower_url = url.to_ascii_lowercase();
+            if !(lower_url.starts_with("http://") || lower_url.starts_with("https://")) {
+                return Err(
+                    "QBITTORRENT_URL must start with http:// or https:// for the qBittorrent Web API"
+                        .to_string(),
+                );
+            }
+            if self.qbittorrent_username.is_some() != self.qbittorrent_password.is_some() {
+                return Err(
+                    "QBITTORRENT_USERNAME and QBITTORRENT_PASSWORD must be set together"
+                        .to_string(),
+                );
+            }
+        }
+
+        if !matches!(
+            self.egress_profile.as_str(),
+            "tor-socks" | "tor-socks-netns"
+        ) {
             return Err(format!(
-                "unsupported BRIDGE_EGRESS_PROFILE {}; only tor-socks is currently implemented",
+                "unsupported BRIDGE_EGRESS_PROFILE {}; expected tor-socks or tor-socks-netns",
                 self.egress_profile
             ));
+        }
+
+        if self.require_turn && self.turn_health_addr.is_none() {
+            return Err(
+                "BRIDGE_TURN_HEALTH_ADDR is required when BRIDGE_REQUIRE_TURN is enabled"
+                    .to_string(),
+            );
         }
 
         if self.advanced_browser_peer_mode && self.max_browser_shadow_peers_per_job == 0 {
@@ -161,6 +208,18 @@ fn env_socket(name: &str, default: &str) -> Result<SocketAddr, String> {
         .unwrap_or_else(|_| default.to_string())
         .parse::<SocketAddr>()
         .map_err(|error| format!("{name} must be host:port: {error}"))
+}
+
+fn env_optional_socket(name: &str) -> Result<Option<SocketAddr>, String> {
+    env::var(name)
+        .ok()
+        .filter(|value| !value.is_empty())
+        .map(|value| {
+            value
+                .parse::<SocketAddr>()
+                .map_err(|error| format!("{name} must be host:port: {error}"))
+        })
+        .transpose()
 }
 
 fn env_u64(name: &str, default: u64) -> Result<u64, String> {
@@ -217,6 +276,10 @@ mod tests {
             qbittorrent_password: None,
             egress_profile: "tor-socks".to_string(),
             enforce_egress_policy: true,
+            turn_health_addr: None,
+            require_turn: false,
+            turn_secret: None,
+            turn_uris: vec![],
             advanced_browser_peer_mode: false,
             require_cache_encryption: false,
         };
@@ -262,6 +325,36 @@ mod tests {
     }
 
     #[test]
+    fn accepts_tor_socks_netns_profile() {
+        let mut config = valid_config();
+        config.egress_profile = "tor-socks-netns".to_string();
+
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_required_turn_without_health_addr() {
+        let mut config = valid_config();
+        config.require_turn = true;
+
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .contains("BRIDGE_TURN_HEALTH_ADDR")
+        );
+    }
+
+    #[test]
+    fn accepts_required_turn_with_health_addr() {
+        let mut config = valid_config();
+        config.require_turn = true;
+        config.turn_health_addr = Some("127.0.0.1:3478".parse().unwrap());
+
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
     fn rejects_shadow_peers_per_job_above_capacity() {
         let mut config = valid_config();
         config.max_workers = 1;
@@ -271,12 +364,55 @@ mod tests {
     }
 
     #[test]
-    fn accepts_named_worker_backends() {
-        for backend in ["librqbit", "qbittorrent", "libtorrent-rasterbar"] {
-            let mut config = valid_config();
-            config.worker_backend = backend.to_string();
-            assert!(config.validate().is_ok(), "{backend}");
-        }
+    fn accepts_production_worker_backends_when_configured() {
+        let mut config = valid_config();
+        config.worker_backend = "librqbit".to_string();
+        assert!(config.validate().is_ok());
+
+        let mut config = valid_config();
+        config.worker_backend = "qbittorrent".to_string();
+        config.qbittorrent_url = Some("http://127.0.0.1:8080".to_string());
+        assert!(config.validate().is_ok());
+    }
+
+    #[test]
+    fn rejects_qbittorrent_backend_without_url() {
+        let mut config = valid_config();
+        config.worker_backend = "qbittorrent".to_string();
+
+        assert!(config.validate().unwrap_err().contains("QBITTORRENT_URL"));
+    }
+
+    #[test]
+    fn rejects_qbittorrent_url_without_http_scheme() {
+        let mut config = valid_config();
+        config.worker_backend = "qbittorrent".to_string();
+        config.qbittorrent_url = Some("file:///tmp/qbit".to_string());
+
+        assert!(config.validate().unwrap_err().contains("http://"));
+    }
+
+    #[test]
+    fn rejects_partial_qbittorrent_credentials() {
+        let mut config = valid_config();
+        config.worker_backend = "qbittorrent".to_string();
+        config.qbittorrent_url = Some("http://127.0.0.1:8080".to_string());
+        config.qbittorrent_username = Some("admin".to_string());
+
+        assert!(
+            config
+                .validate()
+                .unwrap_err()
+                .contains("must be set together")
+        );
+    }
+
+    #[test]
+    fn rejects_libtorrent_backend_until_adapter_exists() {
+        let mut config = valid_config();
+        config.worker_backend = "libtorrent-rasterbar".to_string();
+
+        assert!(config.validate().unwrap_err().contains("unsupported"));
     }
 
     fn valid_config() -> BridgeConfig {
@@ -301,6 +437,10 @@ mod tests {
             qbittorrent_password: None,
             egress_profile: "tor-socks".to_string(),
             enforce_egress_policy: true,
+            turn_health_addr: None,
+            require_turn: false,
+            turn_secret: None,
+            turn_uris: vec![],
             advanced_browser_peer_mode: false,
             require_cache_encryption: false,
         }

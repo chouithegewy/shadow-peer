@@ -6,10 +6,10 @@ and each states exactly what it does and does **not** establish.
 
 | Layer | Proves | Where it runs | Status |
 |------|--------|---------------|--------|
-| **1. Intake isolation** (`free_torrents_sanitize.rs`) | The bridge only accepts a magnet via a Tor-routable `https` webseed; it strips every `udp://` and `wss://` announce endpoint first, and refuses a magnet with no Tor-compatible source. | `cargo test` (offline) | ✅ passing |
+| **1. Intake isolation** (`free_torrents_sanitize.rs`) | The bridge accepts magnets with supported discovery sources, keeps `udp://` trackers, strips browser-native `wss://` trackers, and prefers an `https` `xs`/webseed when present. | `cargo test` (offline) | ✅ passing |
 | **2. Browser isolation** (`browser/`) | At runtime the *browser* only ever contacts the bridge's own origin — never a tracker/DHT/webseed host from the magnet. The client never joins the public swarm. | headless Chrome, offline | ✅ passing |
 | **3. Tor-live download** (`live/`) | A real public-domain torrent downloads end-to-end over the Tor-routed webseed, is served over HTTP range, and the bridge makes **zero** direct (non-loopback) connections. | a Tor-connected host | ✍️ written; hardened via netns_tor.sh |
-| **4. Shadow-swarm peers** | Browsers exchange verified pieces as peers in the private swarm. | — | ⛔ blocked (M4 unbuilt) |
+| **4. Shadow-swarm peers** | Browsers exchange verified pieces as peers in the private swarm through the Rust overlay protocol compiled to WASM. | headless Chrome, offline | ✅ browser-runner coverage |
 
 ## Running them
 
@@ -36,7 +36,8 @@ an enforced no-leak guarantee. Needs root + a Tor backend + live Tor reachabilit
     sudo tests/live/netns_tor.sh status      # asserts: no default route; direct TCP+DNS
                                              # blocked; SOCKS reachable; egress IsTor=true
     sudo tests/live/netns_tor.sh exec -- \
-         env BRIDGE_SKIP_ARTI_START=1 tests/live/tor_smoke_test.sh
+         env BRIDGE_SKIP_ARTI_START=1 BRIDGE_EGRESS_PROFILE=tor-socks-netns \
+             tests/live/tor_smoke_test.sh
     sudo tests/live/netns_tor.sh down
 
 The default backend is Arti. On Debian-style hosts without Arti, install `tor` and run
@@ -48,7 +49,8 @@ host veth.
 All tests use public-domain / Creative Commons torrents from the
 [WebTorrent free-torrents list](https://github.com/webtorrent/webtorrent/blob/master/docs/free-torrents.md)
 (Sintel, Big Buck Bunny — Blender open movies). Each carries an `https://webtorrent.io`
-webseed, which is what survives sanitization and makes the torrent reachable over Tor.
+webseed, which the bridge prefers for metadata/webseed downloads when available; UDP
+trackers are retained by policy.
 
 ## What is NOT proven yet
 
@@ -57,6 +59,6 @@ webseed, which is what survives sanitization and makes the torrent reachable ove
   `socks_proxy_url` note). A bare `tor_smoke_test.sh` run still has this gap; running it under
   `netns_tor.sh` (see Hardened Layer-3) closes it — DNS is forced through Arti's DNS port, and
   no other route exists — so the covertness claim holds inside the namespace.
-- **The browser private swarm (layer 4).** The TURN/WebRTC piece exchange is unimplemented —
-  only the transport-agnostic core in `src/overlay/` exists, and it is not wired to any
-  signaling/transport. There is nothing to drive end-to-end, so no honest test can exist yet.
+- **Runtime peer scoring.** The browser private swarm uses the Rust overlay codec through
+  WASM for DataChannel request/block traffic, but invalid-piece scoring and peer bans from
+  `src/overlay/score.rs` are still not wired into a runtime peer manager.

@@ -44,10 +44,16 @@ P2P WebRTC DataChannel piece exchange using relay-only TURN connections orchestr
 | 4 | M3.4: MSE Playback & Transmuxing | Update `index.html` for MSE and worker integration. | M3.3 | DONE |
 | 5 | M3.5: Integration & Verification | Run all tests and audit integrity. | M3.4 | DONE |
 | 6 | M4.1: Architecture & Interface Contracts | Design WebRTC signaling, SSE events, and update `PROJECT.md`. | M3.5 | DONE |
-| 7 | M4.2: E2E Test Suite & Coturn Setup | Update `run.sh` to start coturn; create `swarm_test.mjs`. | M4.1 | IN_PROGRESS |
-| 8 | M4.3: Bridge Signaling Endpoints | Implement `GET /events` and `POST /signal` in coordinator. | M4.2 | PLANNED |
-| 9 | M4.4: WebRTC Peer Connections | Implement client WebRTC relay connections and binary piece transfer. | M4.3 | PLANNED |
-| 10| M4.5: Integration & Verification | Verify E2E swarm test, audit integrity, ensure zero regressions. | M4.4 | PLANNED |
+| 7 | M4.2: E2E Test Suite & Coturn Setup | Update `run.sh` to start coturn; create `swarm_test.mjs`. | M4.1 | DONE |
+| 8 | M4.3: Bridge Signaling Endpoints | Implement `GET /events` and `POST /signal` in coordinator. | M4.2 | DONE |
+| 9 | M4.4: WebRTC Peer Connections | Implement client WebRTC relay connections and binary piece transfer. | M4.3 | DONE |
+| 10| M4.5: Integration & Verification | Verify E2E swarm test, audit integrity, ensure zero regressions. | M4.4 | DONE |
+| 11| M5.1: Practical Shadow Peer Scaling | Multiple shadow workers per job with scheduler capacity tracking. | M2 | DONE |
+| 12| M5.2: Advanced Browser Shadow Mode | Explicit browser peer registration and one shadow worker per registered browser peer when capacity allows. | M5.1 | DONE |
+| 13| M5.3: Production Worker Backend Gate | qBittorrent backend requires production config at startup; unimplemented libtorrent backend is rejected. | M5.1 | DONE |
+| 14| M6.1: Netns Egress Profile | `tor-socks-netns` profile fails closed when a default route is visible. | M5.1 | DONE |
+| 15| M6.2: Ops Health & Metrics | `/health` includes egress/TURN/workers/rate limits; `/metrics` exposes text metrics. | M6.1 | DONE |
+| 16| M6.3: Cache & Log Hardening | Private cache permissions and expanded sensitive event scrubbing. | M6.1 | DONE |
 
 ## Interface Contracts
 ### Main Thread ↔ Web Worker (`piece-worker.js`)
@@ -79,9 +85,29 @@ Request body:
 }
 ```
 
+### Browser Peer Registration (`POST /api/jobs/{job_id}/browser-peers`)
+Request body:
+```json
+{
+  "peerId": "browser-peer-id"
+}
+```
+
+First registration returns `201 Created`; re-registering the same peer returns `200 OK`.
+The response includes `jobId`, `peerId`, `advancedMode`, `allocationState`,
+`shadowWorkerId`, `browserShadowPeerCount`, and `maxBrowserShadowPeersPerJob`.
+
+### Ops Endpoints
+- `GET /health` returns coordinator, egress, TURN, worker-capacity, and rate-limit status.
+- `GET /metrics` returns Prometheus-style text metrics for bridge health, egress checks,
+  TURN checks, worker capacity, and rate limiting. When `BRIDGE_AUTH_TOKEN` is set,
+  `/metrics` requires the same bearer token as other protected endpoints.
+
 ### DataChannel Protocol
-- **Piece Request (JSON string)**:
-  `{ "type": "request", "index": number }`
-- **Piece Data Response (Binary ArrayBuffer)**:
-  - First 4 bytes: `uint32` Big-Endian Piece Index
-  - Remaining bytes: Raw piece data payload
+- DataChannel payloads are binary `Envelope` messages encoded by
+  `src/overlay/protocol.rs` and exposed to the browser through the WASM
+  `WasmOverlayProtocol` binding.
+- Piece requests use `OverlayMessage::Request { piece, offset, length }`.
+- Piece responses use `OverlayMessage::Block { piece, offset, data }`.
+- Incoming messages are decoded and validated against the job `PiecePolicy` before the
+  browser reads from or writes to OPFS.
