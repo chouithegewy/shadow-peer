@@ -33,11 +33,17 @@ New auth-gated route returning the coordinator's view of the caller.
 
 **Production nuance (must-fix):** chilos.dev terminates TLS behind a reverse proxy,
 so `ConnectInfo<SocketAddr>` at the bridge is the proxy's loopback address, not the
-real client. `whoami` must derive the client IP from a trusted `X-Forwarded-For` /
-`X-Real-IP` header when present, falling back to `ConnectInfo` otherwise.
-With a single trusted reverse proxy, the client is the **leftmost**
-`X-Forwarded-For` entry; the helper parses that entry and, if it is malformed,
-falls back to the socket address.
+real client. `whoami` must derive the client IP from a trusted header when present,
+falling back to `ConnectInfo` otherwise.
+
+**Header precedence (single trusted proxy):** with one appending reverse proxy
+(nginx `$proxy_add_x_forwarded_for`), the client can put anything in the *leftmost*
+`X-Forwarded-For` entry — only the value the proxy itself appends (the **rightmost**
+entry) and `X-Real-IP` (set by the proxy to `$remote_addr`) are trustworthy.
+Resolution order is therefore: **`X-Real-IP` → rightmost `X-Forwarded-For` entry →
+socket**. Trusting the leftmost entry would let a client spoof its way into a fresh
+rate-limit bucket per request, defeating the `/api/auth` brute-force protection — so
+it is explicitly avoided.
 
 **Shared helper + rate-limiter fix (folded in):** introduce one
 `client_ip(headers, connect_info) -> (IpAddr, Source)` helper. Route both `whoami`
@@ -124,9 +130,11 @@ Browser: pc.getStats() (local) ────────▶ srflx/relay candidate
 
 ## Security / Privacy Notes
 
-- `X-Forwarded-For` is only trusted when `BRIDGE_TRUST_FORWARDED_FOR` is set, so a
+- Forwarded headers are only trusted when `BRIDGE_TRUST_FORWARDED_FOR` is set, so a
   directly-exposed bridge cannot be spoofed into mis-bucketing rate limits or
-  reporting a forged client IP.
+  reporting a forged client IP. Even when trusted, only proxy-controlled values are
+  used (`X-Real-IP`, then the rightmost `X-Forwarded-For` entry the proxy appended),
+  so a client cannot spoof a forwarded header to evade rate limiting.
 - Exit-IP probing adds egress to `check.torproject.org` over Tor; disablable.
 - The panel never reveals another browser peer's real IP — only `srflx`/`relay`
   addresses, which peers already exchange to connect.

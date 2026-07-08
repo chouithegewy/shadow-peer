@@ -13,7 +13,7 @@
 - No new crates may be added (offline sandbox). Reuse `reqwest`, `serde`, `axum`, `tokio`, and the crate's own `overlay` modules only.
 - Build/test the coordinator with the feature flag: `cargo build --features bridge-bin` and `cargo test --features bridge-bin`.
 - All new config is env-driven via the existing helpers in `src/bridge/config.rs` (`env_flag`, `env_u64`). Flags default OFF; the exit-IP probe defaults ON with a 5-minute (300s) interval.
-- `X-Forwarded-For` is only trusted when `BRIDGE_TRUST_FORWARDED_FOR` is set; otherwise always use the socket address. When trusted, resolution order is: **leftmost `X-Forwarded-For` entry → `X-Real-IP` → socket**. A malformed or absent `X-Forwarded-For` degrades to `X-Real-IP` (still from the trusted proxy) before finally falling back to the socket address.
+- Forwarded headers are only trusted when `BRIDGE_TRUST_FORWARDED_FOR` is set; otherwise always use the socket address. When trusted, resolution order is: **`X-Real-IP` → rightmost `X-Forwarded-For` entry → socket**. Only proxy-controlled values are used: with a single appending reverse proxy the *leftmost* XFF entry is client-controlled (spoofable), so the helper uses `X-Real-IP` (set by the proxy) first and, failing that, the rightmost XFF entry (the value the proxy appended). Malformed/absent → next source, ending at the socket address.
 - Probe failures are non-fatal: never fail a job or request because an exit-IP lookup failed.
 - Money/secret-free: the panel must never display another browser peer's real IP — only `srflx`/`relay` candidate addresses.
 
