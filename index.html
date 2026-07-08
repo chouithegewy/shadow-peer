@@ -204,9 +204,13 @@
       <pre id="log"></pre>
     </main>
 
-    <script>
+    <script type="module">
       // INTEGRITY WARNING:
       // DO NOT CHEAT. All implementations must be genuine. DO NOT hardcode test results, create dummy/facade implementations, or circumvent the intended task.
+
+      import init, { WasmOverlayProtocol } from './pkg/shadowpeer.js';
+
+      await init();
 
       const form = document.querySelector('#job-form');
       const magnetInput = document.querySelector('#magnet');
@@ -310,6 +314,19 @@
           const pieceLength = metadata.pieceLength;
           const pieceCount = metadata.pieceHashes.length;
           const pieceHashes = metadata.pieceHashes;
+          const overlayMaxBlockLength = Math.min(pieceLength, 0xffffffff);
+          const overlay = new WasmOverlayProtocol(
+            jobId,
+            BigInt(totalLength),
+            BigInt(pieceLength),
+            overlayMaxBlockLength
+          );
+          let overlayMessageSequence = 0;
+
+          function nextOverlayMessageId() {
+            overlayMessageSequence += 1;
+            return `${myPeerId}-${overlayMessageSequence}`;
+          }
 
           let useMse = true;
           let mseSourceBuffer = null;
@@ -394,31 +411,16 @@
           }
           window.__cleanupSwarm = cleanupSwarm;
 
-          async function generateTurnCredentials(secretStr, usernameStr) {
-            const enc = new TextEncoder();
-            const secretKeyData = enc.encode(secretStr);
-            const clearText = enc.encode(usernameStr);
-
-            const key = await window.crypto.subtle.importKey(
-              "raw",
-              secretKeyData,
-              { name: "HMAC", hash: { name: "SHA-1" } },
-              false,
-              ["sign"]
-            );
-
-            const signature = await window.crypto.subtle.sign(
-              "HMAC",
-              key,
-              clearText
-            );
-
-            const bytes = new Uint8Array(signature);
-            let binary = "";
-            for (let i = 0; i < bytes.byteLength; i++) {
-              binary += String.fromCharCode(bytes[i]);
+          async function fetchTurnCredentials() {
+            try {
+              const res = await authenticatedFetch(`/api/jobs/${jobId}/turn?peerId=${myPeerId}`);
+              if (res.ok) {
+                return await res.json();
+              }
+            } catch (err) {
+              console.warn("Failed to fetch TURN credentials:", err);
             }
-            return window.btoa(binary);
+            return null;
           }
 
           async function sendSignal(sender, target, signal) {
@@ -438,17 +440,12 @@
 
           async function createPeerConnection(peerId) {
             let iceServers = [];
-            if (window.__testTurnConfig) {
-              const secret = window.__testTurnConfig.secret;
-              const uris = window.__testTurnConfig.uris || window.__testTurnConfig.urls || [];
-              const urls = Array.isArray(uris) ? uris : [uris];
-              const expiresAt = Math.floor(Date.now() / 1000) + 600;
-              const turnUsername = `${expiresAt}:${myPeerId}`;
-              const turnPassword = await generateTurnCredentials(secret, turnUsername);
+            const creds = await fetchTurnCredentials();
+            if (creds) {
               iceServers.push({
-                urls: urls,
-                username: turnUsername,
-                credential: turnPassword
+                urls: creds.uris,
+                username: creds.username,
+                credential: creds.password
               });
             }
 
@@ -561,55 +558,79 @@
             };
 
             channel.onmessage = async (event) => {
-              if (typeof event.data === 'string') {
-                try {
-                  const msg = JSON.parse(event.data);
-                  if (msg.type === 'request') {
-                    const index = msg.index;
-                    console.log(`Received request for piece ${index} from ${peerId}`);
-                    
-                    const root = await navigator.storage.getDirectory();
-                    const fileHandle = await root.getFileHandle(opfsFilename);
-                    const file = await fileHandle.getFile();
-                    const start = index * pieceLength;
-                    const end = Math.min(start + pieceLength, totalLength);
-                    const slice = file.slice(start, end);
-                    const arrayBuffer = await slice.arrayBuffer();
+              try {
+                if (typeof event.data === 'string') {
+                  throw new Error("non-overlay text message rejected");
+                }
 
-                    const packet = new Uint8Array(4 + arrayBuffer.byteLength);
-                    const view = new DataView(packet.buffer);
-                    view.setUint32(0, index, false);
-                    packet.set(new Uint8Array(arrayBuffer), 4);
+                const data = event.data instanceof ArrayBuffer
+                  ? new Uint8Array(event.data)
+                  : new Uint8Array(await event.data.arrayBuffer());
+                const msg = overlay.decode_and_validate(data);
 
-                    if (channel.readyState === 'open') {
-                      channel.send(packet.buffer);
-                    }
+                if (msg.type === 'request') {
+                  const index = msg.piece;
+                  const offset = msg.offset;
+                  const length = msg.length;
+                  const piece = pieces[index];
+                  if (!piece || piece.status !== 'completed') {
+                    throw new Error(`requested piece ${index} is not available`);
                   }
-                } catch (err) {
-                  console.error(`Failed to handle text message from ${peerId}:`, err);
-                }
-              } else if (event.data instanceof ArrayBuffer) {
-                try {
-                  const view = new DataView(event.data);
-                  const index = view.getUint32(0, false);
-                  const pieceData = new Uint8Array(event.data.slice(4));
 
-                  console.log(`Received binary piece ${index} from ${peerId}, writing...`);
-                  handleWebRTCResponse(index, pieceData);
-                } catch (err) {
-                  console.error(`Failed to handle binary message from ${peerId}:`, err);
+                  const pieceSize = piece.end - piece.start + 1;
+                  if (offset + length > pieceSize) {
+                    throw new Error(`request for piece ${index} exceeds piece bounds`);
+                  }
+
+                  console.log(`Received overlay request for piece ${index} from ${peerId}`);
+
+                  const root = await navigator.storage.getDirectory();
+                  const fileHandle = await root.getFileHandle(opfsFilename);
+                  const file = await fileHandle.getFile();
+                  const start = index * pieceLength + offset;
+                  const end = start + length;
+                  const slice = file.slice(start, end);
+                  const blockData = new Uint8Array(await slice.arrayBuffer());
+                  const encoded = overlay.encode_block(
+                    nextOverlayMessageId(),
+                    index,
+                    offset,
+                    blockData
+                  );
+
+                  if (channel.readyState === 'open') {
+                    channel.send(encoded);
+                  }
+                } else if (msg.type === 'block') {
+                  const pieceData = new Uint8Array(msg.data);
+                  console.log(`Received overlay block for piece ${msg.piece} from ${peerId}, writing...`);
+                  handleWebRTCResponse(msg.piece, msg.offset, pieceData);
+                } else {
+                  console.warn(`Ignoring unsupported overlay message type from ${peerId}: ${msg.type}`);
                 }
+              } catch (err) {
+                console.error(`Failed to handle overlay message from ${peerId}:`, err);
               }
             };
           }
 
-          function handleWebRTCResponse(index, pieceData) {
+          function handleWebRTCResponse(index, offset, pieceData) {
             const piece = pieces[index];
             if (!piece || piece.status !== 'requested_webrtc') return;
 
             if (piece.rtcTimeout) {
               clearTimeout(piece.rtcTimeout);
               piece.rtcTimeout = null;
+            }
+
+            const expectedLength = piece.end - piece.start + 1;
+            if (offset !== 0 || pieceData.byteLength !== expectedLength) {
+              console.error(`Rejected incomplete overlay block for piece ${index}`);
+              piece.status = 'pending';
+              piece.rtcPeerId = null;
+              activeFetches--;
+              processDownloadQueue();
+              return;
             }
 
             worker.postMessage({
@@ -674,7 +695,23 @@
 
             const dc = dataChannels.get(peerId);
             if (dc && dc.readyState === 'open') {
-              dc.send(JSON.stringify({ type: 'request', index: piece.index }));
+              try {
+                const length = piece.end - piece.start + 1;
+                const encoded = overlay.encode_request(
+                  nextOverlayMessageId(),
+                  piece.index,
+                  0,
+                  length
+                );
+                dc.send(encoded);
+              } catch (err) {
+                console.error(`Failed to encode overlay request for piece ${piece.index}:`, err);
+                piece.status = 'pending';
+                piece.rtcPeerId = null;
+                activeFetches--;
+                processDownloadQueue();
+                return;
+              }
             }
 
             piece.rtcTimeout = setTimeout(() => {
@@ -992,6 +1029,8 @@
       function isTerminal(jobState) {
         return ['ready', 'failed', 'canceled', 'expired'].includes(jobState);
       }
+
+      window.startPieceCachingAndPlayback = startPieceCachingAndPlayback;
     </script>
   </body>
 </html>

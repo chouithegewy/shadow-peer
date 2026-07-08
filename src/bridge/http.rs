@@ -1,5 +1,3 @@
-use std::fs;
-
 use axum::body::Bytes;
 use axum::extract::{ConnectInfo, DefaultBodyLimit, Path, State};
 use axum::http::header::{AUTHORIZATION, RANGE, RETRY_AFTER};
@@ -11,12 +9,14 @@ use axum::routing::{get, post};
 use axum::{Json, Router, extract::Request};
 use futures_util::stream::Stream;
 use serde::{Deserialize, Serialize};
-use std::net::SocketAddr;
+use std::net::{SocketAddr, TcpStream};
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 use tokio::runtime::Builder as TokioRuntimeBuilder;
 
 use super::auth::{mint_token, verify_token};
+use super::cache::create_private_dir;
 use super::config::BridgeConfig;
 use super::egress::EgressStatus;
 use super::job::{
@@ -46,7 +46,7 @@ pub fn run_http_server(config: BridgeConfig) -> Result<(), String> {
 }
 
 async fn run_http_server_async(config: BridgeConfig) -> Result<(), String> {
-    fs::create_dir_all(&config.cache_dir).map_err(|error| {
+    create_private_dir(&config.cache_dir).map_err(|error| {
         format!(
             "failed to create cache dir {}: {error}",
             config.cache_dir.display()
@@ -66,6 +66,10 @@ async fn run_http_server_async(config: BridgeConfig) -> Result<(), String> {
         auth_secret: config.auth_token.clone(),
         auth_token_ttl: config.auth_token_ttl,
         rate_limiter: rate_limiter.clone(),
+        turn_health_addr: config.turn_health_addr,
+        require_turn: config.require_turn,
+        turn_secret: config.turn_secret.clone(),
+        turn_uris: config.turn_uris.clone(),
     };
 
     let manager_clone = manager.clone();
@@ -87,6 +91,7 @@ async fn run_http_server_async(config: BridgeConfig) -> Result<(), String> {
     let app = Router::new()
         .route("/", get(index))
         .route("/health", get(health))
+        .route("/metrics", get(metrics))
         .route("/piece-worker.js", get(serve_piece_worker))
         .route("/pkg/shadowpeer.js", get(serve_shadowpeer_js))
         .route("/pkg/shadowpeer_bg.wasm", get(serve_shadowpeer_wasm))
@@ -99,11 +104,13 @@ async fn run_http_server_async(config: BridgeConfig) -> Result<(), String> {
         .route("/api/jobs/{id}/pieces/have", post(report_pieces_have))
         .route("/api/jobs/{id}/events", get(subscribe_job_events))
         .route("/api/jobs/{id}/signal", post(post_job_signal))
+        .route("/api/jobs/{id}/turn", get(get_turn_credentials))
         .route("/api/workers", get(list_workers))
         .route("/api/workers/{id}/health", post(worker_health_check))
         .route("/api/workers/{id}/cleanup", post(worker_cleanup))
         .route("/api/workers/{id}/priority", post(worker_set_priority))
         .route("/media/{id}", get(serve_media))
+        .route("/media/{id}/stream", get(stream_media))
         .layer(middleware::from_fn_with_state(
             app_state.clone(),
             auth_middleware,
@@ -152,27 +159,162 @@ async fn serve_shadowpeer_wasm() -> impl IntoResponse {
 #[derive(Serialize)]
 struct HealthResponse {
     ok: bool,
-    transport: &'static str,
+    transport: String,
     coordinator: &'static str,
     egress: EgressStatus,
+    turn: TurnStatus,
     workers: SchedulerSnapshot,
     rate_limit: RateLimitMetrics,
 }
 
 async fn health(State(app_state): State<AppState>) -> Json<HealthResponse> {
     let egress = app_state.manager.egress_status();
+    let turn = turn_status(app_state.turn_health_addr, app_state.require_turn);
     let workers = app_state.manager.worker_status();
     let rate_limit = app_state.rate_limiter.metrics();
-    let ok = egress.checks.iter().all(|check| check.ok);
+    let ok = egress.checks.iter().all(|check| check.ok) && turn.checks.iter().all(|check| check.ok);
 
     Json(HealthResponse {
         ok,
-        transport: "tor-socks",
+        transport: egress.profile.clone(),
         coordinator: "in-memory",
         egress,
+        turn,
         workers,
         rate_limit,
     })
+}
+
+async fn metrics(State(app_state): State<AppState>) -> impl IntoResponse {
+    let egress = app_state.manager.egress_status();
+    let turn = turn_status(app_state.turn_health_addr, app_state.require_turn);
+    let workers = app_state.manager.worker_status();
+    let rate_limit = app_state.rate_limiter.metrics();
+    let body = render_metrics(&egress, &turn, &workers, &rate_limit);
+
+    Response::builder()
+        .header("content-type", "text/plain; version=0.0.4")
+        .body(axum::body::Body::from(body))
+        .unwrap()
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnStatus {
+    required: bool,
+    configured: bool,
+    checks: Vec<TurnCheckStatus>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnCheckStatus {
+    name: String,
+    ok: bool,
+    detail: String,
+}
+
+fn turn_status(turn_health_addr: Option<SocketAddr>, required: bool) -> TurnStatus {
+    let mut checks = Vec::new();
+    match turn_health_addr {
+        Some(addr) => {
+            let reachable = TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_ok();
+            checks.push(TurnCheckStatus {
+                name: "tcp_reachable".to_string(),
+                ok: reachable,
+                detail: addr.to_string(),
+            });
+        }
+        None => {
+            checks.push(TurnCheckStatus {
+                name: "configured".to_string(),
+                ok: !required,
+                detail: if required {
+                    "BRIDGE_TURN_HEALTH_ADDR is required".to_string()
+                } else {
+                    "not configured".to_string()
+                },
+            });
+        }
+    }
+
+    TurnStatus {
+        required,
+        configured: turn_health_addr.is_some(),
+        checks,
+    }
+}
+
+fn render_metrics(
+    egress: &EgressStatus,
+    turn: &TurnStatus,
+    workers: &SchedulerSnapshot,
+    rate_limit: &RateLimitMetrics,
+) -> String {
+    let health_ok =
+        egress.checks.iter().all(|check| check.ok) && turn.checks.iter().all(|check| check.ok);
+    let mut out = String::new();
+    out.push_str("# TYPE shadowpeer_health_ok gauge\n");
+    out.push_str(&format!(
+        "shadowpeer_health_ok {}\n",
+        bool_metric(health_ok)
+    ));
+    out.push_str("# TYPE shadowpeer_workers gauge\n");
+    out.push_str(&format!(
+        "shadowpeer_workers{{state=\"max\"}} {}\n",
+        workers.max_workers
+    ));
+    out.push_str(&format!(
+        "shadowpeer_workers{{state=\"active\"}} {}\n",
+        workers.active_workers
+    ));
+    out.push_str(&format!(
+        "shadowpeer_workers{{state=\"available\"}} {}\n",
+        workers.available_workers
+    ));
+    out.push_str("# TYPE shadowpeer_rate_limit_total counter\n");
+    out.push_str(&format!(
+        "shadowpeer_rate_limit_total{{result=\"allowed\"}} {}\n",
+        rate_limit.allowed_total
+    ));
+    out.push_str(&format!(
+        "shadowpeer_rate_limit_total{{result=\"rejected\"}} {}\n",
+        rate_limit.rejected_total
+    ));
+    out.push_str("# TYPE shadowpeer_rate_limit_active gauge\n");
+    out.push_str(&format!(
+        "shadowpeer_rate_limit_active{{kind=\"clients\"}} {}\n",
+        rate_limit.tracked_clients
+    ));
+    out.push_str(&format!(
+        "shadowpeer_rate_limit_active{{kind=\"requests\"}} {}\n",
+        rate_limit.active_requests
+    ));
+    out.push_str("# TYPE shadowpeer_egress_check_ok gauge\n");
+    for check in &egress.checks {
+        out.push_str(&format!(
+            "shadowpeer_egress_check_ok{{check=\"{}\"}} {}\n",
+            metric_label(&check.name),
+            bool_metric(check.ok)
+        ));
+    }
+    out.push_str("# TYPE shadowpeer_turn_check_ok gauge\n");
+    for check in &turn.checks {
+        out.push_str(&format!(
+            "shadowpeer_turn_check_ok{{check=\"{}\"}} {}\n",
+            metric_label(&check.name),
+            bool_metric(check.ok)
+        ));
+    }
+    out
+}
+
+fn bool_metric(value: bool) -> u8 {
+    if value { 1 } else { 0 }
+}
+
+fn metric_label(value: &str) -> String {
+    value.replace('\\', "\\\\").replace('"', "\\\"")
 }
 
 #[derive(Clone)]
@@ -181,6 +323,10 @@ struct AppState {
     auth_secret: Option<String>,
     auth_token_ttl: std::time::Duration,
     rate_limiter: RateLimiter,
+    turn_health_addr: Option<SocketAddr>,
+    require_turn: bool,
+    turn_secret: Option<String>,
+    turn_uris: Vec<String>,
 }
 
 async fn auth_middleware(
@@ -253,8 +399,19 @@ struct AuthResponse {
 
 async fn mint_auth_token(
     State(app_state): State<AppState>,
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Json(payload): Json<AuthRequest>,
 ) -> Result<Json<AuthResponse>, ApiError> {
+    if let Err(retry_after) = app_state.rate_limiter.check(addr.ip()) {
+        let mut err = ApiError::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate limit exceeded".to_string(),
+        );
+        err.headers
+            .push((RETRY_AFTER, retry_after.as_secs().to_string()));
+        return Err(err);
+    }
+
     if let Some(ref secret) = app_state.auth_secret {
         if super::auth::constant_time_eq(payload.secret.as_bytes(), secret.as_bytes()) {
             let token = mint_token(secret, app_state.auth_token_ttl);
@@ -533,6 +690,70 @@ async fn worker_set_priority(
         .map_err(ApiError::from_job_error)
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TurnCredentialsResponse {
+    uris: Vec<String>,
+    username: String,
+    password: String,
+    expires_at: u64,
+}
+
+#[derive(Deserialize)]
+struct TurnCredentialsParams {
+    #[serde(alias = "peerId")]
+    peer_id: String,
+}
+
+async fn get_turn_credentials(
+    State(app_state): State<AppState>,
+    Path(job_id): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<TurnCredentialsParams>,
+) -> Result<Json<TurnCredentialsResponse>, ApiError> {
+    match app_state
+        .manager
+        .browser_peer_registered(&job_id, &params.peer_id)
+    {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(ApiError::new(
+                StatusCode::CONFLICT,
+                "browser peer must register before requesting TURN credentials".to_string(),
+            ));
+        }
+        Err(error) => return Err(ApiError::from_job_error(error)),
+    }
+
+    let secret = app_state.turn_secret.as_ref().ok_or_else(|| {
+        ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "TURN secret not configured".to_string(),
+        )
+    })?;
+
+    if app_state.turn_uris.is_empty() {
+        return Err(ApiError::new(
+            StatusCode::NOT_IMPLEMENTED,
+            "TURN URIs not configured".to_string(),
+        ));
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let ttl = 600;
+
+    let cred = crate::overlay::turn::mint(secret.as_bytes(), &params.peer_id, now, ttl);
+
+    Ok(Json(TurnCredentialsResponse {
+        uris: app_state.turn_uris.clone(),
+        username: cred.username,
+        password: cred.password,
+        expires_at: cred.expires_at,
+    }))
+}
+
 async fn serve_media(
     State(app_state): State<AppState>,
     Path(id): Path<String>,
@@ -560,6 +781,120 @@ async fn serve_media(
             format!("failed to read media file: {error}"),
         )
     })
+}
+
+async fn stream_media(
+    State(_app_state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Response<axum::body::Body>, ApiError> {
+    let active_session = {
+        let sessions = crate::bridge::torrent::get_sessions().lock().map_err(|_| {
+            ApiError::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "failed to lock active sessions map".to_string(),
+            )
+        })?;
+
+        sessions
+            .get(&id)
+            .map(|s| (s.torrent.clone(), s.video_file_id))
+    };
+
+    let (torrent, video_file_id) = match active_session {
+        Some(val) => val,
+        None => {
+            let uri = format!("/media/{}", id);
+            return Ok(Response::builder()
+                .status(StatusCode::SEE_OTHER)
+                .header("Location", uri)
+                .body(axum::body::Body::empty())
+                .unwrap());
+        }
+    };
+
+    let mut stream = torrent.stream(video_file_id).map_err(|error| {
+        ApiError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("failed to stream file from rqbit: {error}"),
+        )
+    })?;
+
+    use axum::http::HeaderValue;
+    use std::io::SeekFrom;
+    use tokio::io::AsyncSeekExt;
+
+    let mut status = StatusCode::OK;
+    let mut output_headers = HeaderMap::new();
+    output_headers.insert("Accept-Ranges", HeaderValue::from_static("bytes"));
+    output_headers.insert(
+        axum::http::header::CONTENT_TYPE,
+        HeaderValue::from_static("video/mp4"),
+    );
+
+    let range_header = headers.get(RANGE);
+    if let Some(range) = range_header {
+        let offset: Option<u64> = range
+            .to_str()
+            .ok()
+            .and_then(|s| s.strip_prefix("bytes="))
+            .and_then(|s| s.split('-').next().and_then(|p| p.parse().ok()));
+
+        if let Some(offset) = offset {
+            if offset >= stream.len() {
+                let mut err = ApiError::new(
+                    StatusCode::RANGE_NOT_SATISFIABLE,
+                    "requested range is not satisfiable".to_string(),
+                );
+                err.headers.push((
+                    axum::http::header::CONTENT_RANGE,
+                    format!("bytes */{}", stream.len()),
+                ));
+                return Err(err);
+            }
+
+            status = StatusCode::PARTIAL_CONTENT;
+            stream
+                .seek(SeekFrom::Start(offset))
+                .await
+                .map_err(|error| {
+                    ApiError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        format!("failed to seek stream: {error}"),
+                    )
+                })?;
+
+            let content_len = stream.len().saturating_sub(stream.position());
+            output_headers.insert(
+                axum::http::header::CONTENT_LENGTH,
+                HeaderValue::from_str(&content_len.to_string()).unwrap(),
+            );
+            output_headers.insert(
+                axum::http::header::CONTENT_RANGE,
+                HeaderValue::from_str(&format!(
+                    "bytes {}-{}/{}",
+                    stream.position(),
+                    stream.len().saturating_sub(1),
+                    stream.len()
+                ))
+                .unwrap(),
+            );
+        }
+    } else {
+        output_headers.insert(
+            axum::http::header::CONTENT_LENGTH,
+            HeaderValue::from_str(&stream.len().to_string()).unwrap(),
+        );
+    }
+
+    let s = tokio_util::io::ReaderStream::with_capacity(stream, 65536);
+    let mut res = Response::builder()
+        .status(status)
+        .body(axum::body::Body::from_stream(s))
+        .unwrap();
+
+    *res.headers_mut() = output_headers;
+    Ok(res)
 }
 
 #[derive(Debug)]
@@ -605,5 +940,54 @@ impl IntoResponse for ApiError {
             }
         }
         res
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metrics_include_workers_rate_limit_egress_and_turn() {
+        let egress = EgressStatus {
+            profile: "tor-socks".to_string(),
+            fail_closed: true,
+            checks: vec![super::super::egress::EgressCheckStatus {
+                name: "profile".to_string(),
+                ok: true,
+                detail: "tor-socks".to_string(),
+            }],
+        };
+        let turn = TurnStatus {
+            required: true,
+            configured: true,
+            checks: vec![TurnCheckStatus {
+                name: "tcp_reachable".to_string(),
+                ok: false,
+                detail: "127.0.0.1:3478".to_string(),
+            }],
+        };
+        let workers = SchedulerSnapshot {
+            max_workers: 4,
+            active_workers: 1,
+            available_workers: 3,
+            workers: Vec::new(),
+        };
+        let rate_limit = RateLimitMetrics {
+            max_requests: 10,
+            window_secs: 60,
+            tracked_clients: 2,
+            active_requests: 3,
+            allowed_total: 5,
+            rejected_total: 1,
+        };
+
+        let metrics = render_metrics(&egress, &turn, &workers, &rate_limit);
+
+        assert!(metrics.contains("shadowpeer_workers{state=\"max\"} 4"));
+        assert!(metrics.contains("shadowpeer_rate_limit_total{result=\"rejected\"} 1"));
+        assert!(metrics.contains("shadowpeer_egress_check_ok{check=\"profile\"} 1"));
+        assert!(metrics.contains("shadowpeer_turn_check_ok{check=\"tcp_reachable\"} 0"));
+        assert!(metrics.contains("shadowpeer_health_ok 0"));
     }
 }

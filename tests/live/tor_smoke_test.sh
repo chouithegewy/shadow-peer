@@ -10,7 +10,8 @@
 # drive_download.py. For a real no-leak guarantee, run this whole script inside the
 # Tor-only namespace built by tests/live/netns_tor.sh (or a Whonix workstation):
 #     sudo tests/live/netns_tor.sh up
-#     sudo tests/live/netns_tor.sh exec -- env BRIDGE_SKIP_ARTI_START=1 tests/live/tor_smoke_test.sh
+#     sudo tests/live/netns_tor.sh exec -- env BRIDGE_SKIP_ARTI_START=1 \
+#         BRIDGE_EGRESS_PROFILE=tor-socks-netns tests/live/tor_smoke_test.sh
 #
 # Env knobs: BRIDGE_PORT (8787), TIMEOUT_SECS (1200), BRIDGE_BIN, ARTI_BIN,
 # BRIDGE_SKIP_ARTI_START (set =1 if you run Tor/Arti yourself). Exit: 0 pass ·

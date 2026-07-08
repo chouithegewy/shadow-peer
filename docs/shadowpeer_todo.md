@@ -70,94 +70,96 @@ against the current working tree.
 
 ## M4 Private Browser Swarm
 
-- Add TURN credential issuance endpoint.
-  - `src/overlay/turn.rs` mints/verifies coturn REST credentials, but nothing exposes
-    credentials to authenticated browsers yet.
+- Harden TURN credential issuance.
+  - `src/overlay/turn.rs` mints/verifies coturn REST credentials and
+    `GET /api/jobs/{job_id}/turn` exposes them to authenticated browsers when configured.
+  - Add stronger session binding and observability around credential issuance.
 
 - Deploy or configure TURN/TURNS.
   - Add relay-only browser ICE config.
   - Do not configure public STUN or fallback direct ICE.
 
-- Implement WebRTC signaling.
-  - Add `POST /api/jobs/{job_id}/signal` or equivalent authenticated signaling transport.
+- Harden browser WebRTC signaling integration.
+  - Bridge-side SSE events and `POST /api/jobs/{job_id}/signal` exist, and the browser
+    uses relay-only ICE with TURN credentials when configured.
   - Scrub or avoid persisting raw ICE candidates and network identifiers.
 
-- Implement DataChannel transport for the overlay protocol.
-  - Use the binary codec in `src/overlay/protocol.rs`.
-  - Add browser encode/decode and policy validation.
+- Continue hardening DataChannel transport for the overlay protocol.
+  - Browser request/block traffic uses the Rust binary codec and per-job policy validation
+    through the `WasmOverlayProtocol` binding.
+  - Add broader coverage for malformed overlay messages and partial-block behavior.
 
 - Implement peer scheduling and in-flight request tracking.
   - Enforce per-peer in-flight limits.
   - Reject unsolicited blocks and completed canceled requests.
   - Connect `Scoreboard` penalties to actual peer disconnect/ban behavior.
 
-- Add `POST /api/jobs/{job_id}/pieces/have`.
-  - Browser peers need a way to report verified local pieces to the coordinator.
+- Complete browser piece availability integration.
+  - `POST /api/jobs/{job_id}/pieces/have` exists.
+  - Browser peers still need verified OPFS/IndexedDB pieces before the endpoint can
+    drive real browser scheduling.
 
 ## M5 Shadow Peer Scaling
 
-- Support multiple shadow peers per torrent/job in practical mode.
+- Completed for the in-process bridge:
+  - Practical mode supports multiple shadow peers per job with
+    `BRIDGE_SHADOW_PEERS_PER_JOB`.
+  - Advanced mode is explicitly gated by `BRIDGE_ADVANCED_BROWSER_PEER_MODE=1`,
+    requires `BRIDGE_MAX_BROWSER_SHADOW_PEERS_PER_JOB >= 1`, and rejects total
+    baseline plus browser shadow capacity above `BRIDGE_MAX_WORKERS`.
+  - `POST /api/jobs/{job_id}/browser-peers` registers browser peers and allocates
+    at most one shadow worker per registered browser peer while capacity allows.
+  - `/api/workers` exposes worker IDs, states, cache paths, backend, egress profile,
+    heartbeat timestamps, command/event history, and `peerId` for browser shadow
+    workers.
+  - Worker control commands exist for health check, cleanup, and priority changes.
+  - qBittorrent is available as the production worker backend when
+    `BRIDGE_WORKER_BACKEND=qbittorrent` and `QBITTORRENT_URL` are configured.
+  - Worker start fails closed on egress policy failures.
 
-- Feature-gate advanced one-shadow-peer-per-browser mode.
-  - Add policy checks and capacity limits before enabling it.
-
-- Add a real worker scheduler.
-  - Track worker IDs, state, heartbeat, capacity, cache path, egress profile, and last
-    heartbeat time.
-
-- Implement worker control events/commands beyond local `run()`.
-  - Needed: progress, metadata acquired, piece verified, file ready, failed, stopped,
-    health check, cleanup, priority changes.
-
-- Add qBittorrent or libtorrent-rasterbar adapter.
-  - Current implementation is `librqbit` only, which is acceptable for local
-    experimentation but not the target first production worker adapter.
-
-- Add egress policy checks before worker start.
-  - Workers should fail closed when the approved route or kill switch is unavailable.
+- Remaining production hardening is now M6 scope: durable/fleet scheduler state,
+  per-worker shutdown independent of job cancellation, network namespace/VM worker
+  isolation, VPN or Tor-to-VPN profiles, cache encryption, and metrics/log plumbing.
 
 ## M6 Hardened Egress And Ops
 
-- Integrate the network namespace harness into runtime/deployment workflows.
-  - `tests/live/netns_tor.sh` exists, but the bridge does not allocate workers inside
-    network namespaces.
+- Completed for the in-process bridge:
+  - `BRIDGE_EGRESS_PROFILE=tor-socks-netns` is a hardened profile for processes run
+    inside `tests/live/netns_tor.sh`; worker start fails when a default route is still
+    visible.
+  - Worker start still fails closed when SOCKS reachability or cache-encryption policy
+    checks fail.
+  - Cache directories and persisted source files are created with private Unix
+    permissions (`0700` dirs, `0600` files). Real encrypted-at-rest storage remains
+    fail-closed behind `BRIDGE_REQUIRE_CACHE_ENCRYPTION`.
+  - `/health` now includes egress, TURN health, worker capacity, and rate-limit status.
+  - `/metrics` exposes text metrics for bridge health, worker capacity, egress checks,
+    TURN checks, and rate limiting.
+  - Event/log scrubbing redacts magnets, ICE candidates and credentials, TURN URIs, and
+    common secret assignments.
 
-- Add VPN-bound and hardened Tor-to-VPN profiles.
-  - The current bridge uses local Arti SOCKS only.
-
-- Add kill-switch tests that are part of normal verification.
-  - Demonstrate fail-closed behavior when egress is unavailable.
-
-- Add cache encryption at rest for sensitive deployments.
-  - Current cache directories persist plaintext downloaded media and metadata.
-
-- Add production observability.
-  - Health should include coordinator dependencies, TURN reachability, worker capacity,
-    and egress profile status.
-  - Add metrics for TURN bandwidth and rate-limit activity.
-
-- Add structured log/event scrubbing.
-  - Avoid raw ICE candidates, TURN credentials, unsanitized magnets, and client network
-    identifiers.
+- Remaining deployment hardening:
+  - VM/Whonix and VPN/Tor-to-VPN worker profiles are not launched by the bridge.
+  - Real encrypted cache storage is not implemented.
+  - TURN bandwidth accounting is limited to health/availability metrics until the TURN
+    service is integrated with the bridge.
 
 ## Validation Commands
 
 Known passing:
 
 ```bash
-cargo test --lib --all-features
-cargo test --test free_torrents_sanitize --all-features
-cargo test --bin bridge --all-features
+cargo test --all-features
+cargo build --release --all-features
 bash tests/live/netns_tor_offline_test.sh
-bash tests/browser/run.sh   # requires local socket/Chrome access
 ```
 
 Environment-dependent:
 
 ```bash
-cargo test --all-features
+bash tests/browser/run.sh
+bash tests/live/tor_smoke_test.sh
 ```
 
-This passes when a local SOCKS listener is available for `tests/m2_e2e_test.rs`, and fails
-from a clean environment without that listener. The live Tor smoke test also needs the
-`201 Created` expectation update noted above.
+The browser runner requires local Chrome/socket access. The live Tor smoke test requires
+the host Tor/network prerequisites documented in `tests/live/tor_smoke_test.sh`.

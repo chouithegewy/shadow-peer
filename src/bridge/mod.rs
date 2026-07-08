@@ -1,4 +1,5 @@
 mod auth;
+mod cache;
 mod config;
 mod egress;
 mod http;

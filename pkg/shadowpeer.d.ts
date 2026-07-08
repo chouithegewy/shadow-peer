@@ -1,6 +1,15 @@
 /* tslint:disable */
 /* eslint-disable */
 
+export class WasmOverlayProtocol {
+    free(): void;
+    [Symbol.dispose](): void;
+    decode_and_validate(bytes: Uint8Array): any;
+    encode_block(message_id: string, piece: number, offset: number, data: Uint8Array): Uint8Array;
+    encode_request(message_id: string, piece: number, offset: number, length: number): Uint8Array;
+    constructor(job_id: string, total_length: bigint, piece_length: bigint, max_block_length: number);
+}
+
 export class WasmPieceVerifier {
     free(): void;
     [Symbol.dispose](): void;
@@ -14,7 +23,12 @@ export type InitInput = RequestInfo | URL | Response | BufferSource | WebAssembl
 
 export interface InitOutput {
     readonly memory: WebAssembly.Memory;
+    readonly __wbg_wasmoverlayprotocol_free: (a: number, b: number) => void;
     readonly __wbg_wasmpieceverifier_free: (a: number, b: number) => void;
+    readonly wasmoverlayprotocol_decode_and_validate: (a: number, b: number, c: number) => [number, number, number];
+    readonly wasmoverlayprotocol_encode_block: (a: number, b: number, c: number, d: number, e: number, f: number, g: number) => [number, number, number, number];
+    readonly wasmoverlayprotocol_encode_request: (a: number, b: number, c: number, d: number, e: number, f: number) => [number, number, number, number];
+    readonly wasmoverlayprotocol_new: (a: number, b: number, c: bigint, d: bigint, e: number) => [number, number, number];
     readonly wasmpieceverifier_new: (a: bigint, b: bigint, c: number, d: number, e: number) => [number, number, number];
     readonly wasmpieceverifier_verify_piece: (a: number, b: number, c: number, d: number) => [number, number];
     readonly race_endpoints: () => any;
@@ -26,6 +40,7 @@ export interface InitOutput {
     readonly __wbindgen_destroy_closure: (a: number, b: number) => void;
     readonly __wbindgen_malloc: (a: number, b: number) => number;
     readonly __externref_table_dealloc: (a: number) => void;
+    readonly __wbindgen_realloc: (a: number, b: number, c: number, d: number) => number;
     readonly __wbindgen_free: (a: number, b: number, c: number) => void;
     readonly __wbindgen_start: () => void;
 }

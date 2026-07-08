@@ -176,8 +176,9 @@ Current MVP mapping:
 
 - Jobs have configurable TTL seconds and active jobs can be marked expired by a background reaper.
 - Cancel sets a worker cancel flag and prevents late worker success from marking media ready.
-- Cancellation does not remove cache data, close signaling sessions, or clean up browser state because those runtime systems do not exist yet.
-- Cache encryption/ephemeral deployment support is not implemented.
+- Cancellation sets worker stop flags and signaling cleanup removes browser peer sessions.
+- Cache data is still retained until TTL/expiry cleanup; encrypted-at-rest cache storage is
+  not implemented.
 
 ### 5.7 Observability
 
@@ -189,9 +190,12 @@ SRD-FR-037: Operators shall be able to inspect job state, worker state, and fail
 
 Current MVP mapping:
 
-- `/health` is static and reports only `{ ok: true, transport: "tor-socks" }`.
-- Job snapshots expose state, basic failure text, dropped-source counts, and a small in-memory log.
-- There is no structured event stream, metrics backend, TURN health, worker capacity status, egress profile status, or sensitive-field scrubber for production logs.
+- `/health` reports coordinator mode, egress checks, TURN health when configured, worker
+  capacity/state snapshots, and rate-limit status.
+- `/metrics` exposes text metrics for health, egress checks, TURN checks, worker capacity,
+  and rate limiting.
+- Job snapshots expose state, basic failure text, dropped-source counts, worker IDs, and a
+  small scrubbed in-memory log.
 
 ## 6. Non-Functional Requirements
 
@@ -240,7 +244,8 @@ M1 - Server HTTP range MVP:
 
 - Implemented in the local bridge. Hardened egress guarantees require the netns live harness.
 - A local job can accept a sanitized magnet.
-- UDP trackers are stripped or rejected when no compatible source remains.
+- UDP trackers are retained by policy; unsupported browser-native tracker schemes are
+  stripped, and magnets are rejected only when no compatible source remains.
 - The server downloads selected video files through the configured proxy path.
 - The browser streams ready media through HTTP range requests.
 
@@ -250,7 +255,9 @@ M2 - Coordinator baseline:
 - Authenticated job creation/status/cancel APIs exist when `BRIDGE_AUTH_TOKEN` is configured.
 - Torrent metadata can be exposed after acquisition, but job state and metadata are not persisted across server restart.
 - Per-piece ownership maps are not durable and remain limited to media-level availability.
-- Shadow peer worker lifecycle is local in-process; fleet scheduling and worker heartbeats are deferred to M5.
+- Shadow peer worker lifecycle, local scheduling, worker snapshots, and worker control
+  commands are implemented in-process. Durable coordinator state and remote fleet
+  scheduling remain future work.
 
 M3 - Browser verified cache:
 
@@ -261,23 +268,37 @@ M3 - Browser verified cache:
 M4 - Private browser swarm:
 
 - Pure protocol, TURN credential, and scoring logic exists in `src/overlay/`.
-- TURN-only WebRTC signaling does not exist.
+- Bridge-side SSE signaling endpoints exist, but browser relay-only ICE wiring and
+  deployed TURN-only WebRTC flow are not complete.
 - Browser peers do not yet exchange pieces over DataChannels.
 - Invalid piece rejection/scoring is not wired into a runtime peer manager.
 
 M5 - Shadow peer scaling:
 
-- Not implemented.
-- Practical mode does not support multiple workers per torrent/job.
-- Advanced per-browser shadow peer mode is not feature-gated or scheduled.
+- Implemented for the in-process production bridge.
+- Practical mode supports multiple workers per torrent/job through
+  `BRIDGE_SHADOW_PEERS_PER_JOB`.
+- Advanced per-browser shadow peer mode is explicitly gated by
+  `BRIDGE_ADVANCED_BROWSER_PEER_MODE=1`, explicit browser peer registration, and
+  per-job browser shadow capacity limits.
+- qBittorrent is the production worker backend when configured with
+  `BRIDGE_WORKER_BACKEND=qbittorrent` and `QBITTORRENT_URL`; `librqbit` remains
+  available for local use.
+- Scheduler state is still in memory, so durable fleet orchestration is outside this
+  milestone.
 
 M6 - Hardened egress:
 
-- Partial test harness only.
-- Network namespace Tor isolation scripts exist under `tests/live/`, but the bridge does not provide integrated network namespace, VM, or Whonix worker profiles.
-- Kill switch behavior is not part of the runtime worker allocation path.
+- Implemented for the in-process bridge plus Linux netns harness path.
+- `BRIDGE_EGRESS_PROFILE=tor-socks-netns` is intended for workloads launched through
+  `tests/live/netns_tor.sh`; workers fail closed if a default route is visible.
+- `/health` reports egress profile status, TURN reachability when configured, worker
+  capacity, and rate-limit status.
+- `/metrics` exposes text metrics for health, worker capacity, egress checks, TURN
+  checks, and rate limiting.
+- Cache directories and source files are private-permission by default.
 - Cache encryption at rest is not implemented.
-- Production log/metric scrubbing is not implemented.
+- VM/Whonix and VPN/Tor-to-VPN worker launch profiles are not integrated into the bridge.
 
 ## 9. Architecture Traceability
 

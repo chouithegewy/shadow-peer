@@ -22,6 +22,6 @@ Scope & rationale: [specs/2026-07-03-shadowpeer-implementation-scope-design.md](
 | 1.2 | Split bridge into `config`, `proxy`, `magnet`, `job`, `worker`, `torrent`, `http`, `media` modules | ⚠️ partial | Formatted source complete; compile blocked before Rust analysis by dependency fetch. |
 | 1.3 | Replace hand-rolled HTTP parser/router with Axum/Tokio handlers | ⚠️ partial | Added typed JSON API and streamed media responses. |
 | 1.4 | Add `ShadowPeerWorker` boundary around current `rqbit` worker | ⚠️ partial | Worker dispatch is isolated from job state; no scaling/fleet adapter yet. |
-| 1.5 | Strengthen magnet validation | ⚠️ partial | Requires valid `xt=urn:btih` or `xt=urn:btmh`; strips UDP and unsupported discovery sources; requires Tor-compatible source. |
+| 1.5 | Strengthen magnet validation | ⚠️ partial | Requires valid `xt=urn:btih` or `xt=urn:btmh`; retains UDP trackers, strips unsupported discovery sources, and requires at least one compatible source. |
 | 1.6 | `cargo fmt --check` | ✅ | exit 0. |
 | 1.7 | `cargo check --features bridge-bin` and wasm check | ❌ fail | Sandbox DNS blocked `index.crates.io`; escalation request rejected by automatic reviewer due usage limit; offline mode confirmed `axum v0.8.9` is not cached. |

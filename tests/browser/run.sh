@@ -138,6 +138,7 @@ wait_port 127.0.0.1 3478 || {
 echo "== bridge on $bridge_url =="
 BRIDGE_BIND="127.0.0.1:$bridge_port" BRIDGE_SKIP_ARTI_START=1 BRIDGE_JOB_TIMEOUT_SECS=5 \
   BRIDGE_CACHE_DIR="$work/cache" ARTI_SOCKS_ADDR="127.0.0.1:$socks_port" \
+  BRIDGE_TURN_SECRET="shared-turn-secret-123" BRIDGE_TURN_URIS="turn:127.0.0.1:3478?transport=udp" \
   "$root/target/debug/bridge" >"$work/bridge.log" 2>&1 & srv=$!
 wait_http "$bridge_url/health" || { echo "FAIL: bridge did not come up"; sed -n '1,20p' "$work/bridge.log"; exit 1; }
 

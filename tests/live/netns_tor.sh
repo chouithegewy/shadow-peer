@@ -44,13 +44,15 @@
 #   # run the real bridge inside, reachable at http://127.0.0.1:8787 on the host:
 #   sudo tests/live/netns_tor.sh up
 #   sudo tests/live/netns_tor.sh exec -- \
-#        env BRIDGE_SKIP_ARTI_START=1 BRIDGE_BIND=127.0.0.1:8787 \
+#        env BRIDGE_SKIP_ARTI_START=1 BRIDGE_EGRESS_PROFILE=tor-socks-netns \
+#            BRIDGE_BIND=127.0.0.1:8787 \
 #            BRIDGE_CACHE_DIR=/var/tmp/sp-cache target/debug/bridge &
 #   sudo tests/live/netns_tor.sh publish 8787
 #
 #   # or run the existing Layer-3 smoke test THROUGH the namespace:
 #   sudo tests/live/netns_tor.sh exec -- \
-#        env BRIDGE_SKIP_ARTI_START=1 tests/live/tor_smoke_test.sh
+#        env BRIDGE_SKIP_ARTI_START=1 BRIDGE_EGRESS_PROFILE=tor-socks-netns \
+#            tests/live/tor_smoke_test.sh
 #
 # Env knobs (defaults): SP_NS=sp-tor  HOST_IP=10.77.0.1  NS_IP=10.77.0.2
 #   SP_SOCKS_PORT=9050  SP_DNS_PORT=9053  SP_TOR_BACKEND=arti
@@ -202,7 +204,7 @@ cmd_up() {
   trap - ERR
   info "up. namespace '${SP_NS}' ready; Tor SOCKS reachable inside at 127.0.0.1:${SP_SOCKS_PORT}"
   echo "   verify:  sudo $0 status"
-  echo "   run:     sudo $0 exec -- env BRIDGE_SKIP_ARTI_START=1 target/debug/bridge"
+  echo "   run:     sudo $0 exec -- env BRIDGE_SKIP_ARTI_START=1 BRIDGE_EGRESS_PROFILE=tor-socks-netns target/debug/bridge"
 }
 
 add_host_firewall_rules() {

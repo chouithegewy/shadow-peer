@@ -1,3 +1,4 @@
+use std::fs;
 use std::net::{SocketAddr, TcpStream};
 use std::time::Duration;
 
@@ -20,9 +21,9 @@ impl EgressPolicy {
             );
         }
 
-        if self.profile != "tor-socks" {
+        if !matches!(self.profile.as_str(), "tor-socks" | "tor-socks-netns") {
             return Err(format!(
-                "unsupported egress profile {}; only tor-socks is currently implemented",
+                "unsupported egress profile {}; expected tor-socks or tor-socks-netns",
                 self.profile
             ));
         }
@@ -38,14 +39,32 @@ impl EgressPolicy {
             )?;
         }
 
+        if self.profile == "tor-socks-netns" {
+            match default_route_present() {
+                Ok(false) => {}
+                Ok(true) => {
+                    return Err(
+                        "egress policy check failed: tor-socks-netns requires no default route"
+                            .to_string(),
+                    );
+                }
+                Err(error) => {
+                    return Err(format!(
+                        "egress policy check failed: could not inspect route table: {error}"
+                    ));
+                }
+            }
+        }
+
         Ok(())
     }
 
     pub(crate) fn status(&self) -> EgressStatus {
         let mut checks = Vec::new();
+        let supported_profile = matches!(self.profile.as_str(), "tor-socks" | "tor-socks-netns");
         checks.push(EgressCheckStatus {
             name: "profile".to_string(),
-            ok: self.profile == "tor-socks",
+            ok: supported_profile,
             detail: self.profile.clone(),
         });
         checks.push(EgressCheckStatus {
@@ -74,9 +93,31 @@ impl EgressPolicy {
             });
         }
 
+        if self.profile == "tor-socks-netns" {
+            match default_route_present() {
+                Ok(false) => checks.push(EgressCheckStatus {
+                    name: "no_default_route".to_string(),
+                    ok: true,
+                    detail: "no default route visible".to_string(),
+                }),
+                Ok(true) => checks.push(EgressCheckStatus {
+                    name: "no_default_route".to_string(),
+                    ok: false,
+                    detail: "default route visible".to_string(),
+                }),
+                Err(error) => checks.push(EgressCheckStatus {
+                    name: "no_default_route".to_string(),
+                    ok: false,
+                    detail: error.to_string(),
+                }),
+            }
+        }
+
         EgressStatus {
             profile: self.profile.clone(),
-            fail_closed: self.enforce_socks_reachable || self.cache_encryption_required,
+            fail_closed: self.enforce_socks_reachable
+                || self.cache_encryption_required
+                || self.profile == "tor-socks-netns",
             checks,
         }
     }
@@ -103,13 +144,15 @@ pub(crate) fn scrub_event(message: impl AsRef<str>) -> String {
     let mut scrubbed = String::with_capacity(message.len());
     for token in message.split_whitespace() {
         let lower = token.to_ascii_lowercase();
-        let replacement = if lower.starts_with("magnet:?") {
+        let replacement = if lower.contains("magnet:?") {
             Some("[redacted-magnet]")
         } else if lower.contains("candidate:") {
             Some("[redacted-ice-candidate]")
+        } else if lower.contains("ice-ufrag") || lower.contains("ice-pwd") {
+            Some("[redacted-ice-credential]")
         } else if lower.contains("turn:") || lower.contains("turns:") {
             Some("[redacted-turn]")
-        } else if lower.starts_with("token=") || lower.starts_with("password=") {
+        } else if contains_secret_assignment(&lower) {
             Some("[redacted-secret]")
         } else {
             None
@@ -121,6 +164,30 @@ pub(crate) fn scrub_event(message: impl AsRef<str>) -> String {
         scrubbed.push_str(replacement.unwrap_or(token));
     }
     scrubbed
+}
+
+fn contains_secret_assignment(token: &str) -> bool {
+    ["token=", "password=", "credential=", "secret=", "key="]
+        .iter()
+        .any(|needle| {
+            token.starts_with(needle)
+                || token.contains(&format!("?{needle}"))
+                || token.contains(&format!("&{needle}"))
+        })
+}
+
+fn default_route_present() -> std::io::Result<bool> {
+    let route_table = fs::read_to_string("/proc/net/route")?;
+    Ok(route_table_has_default_route(&route_table))
+}
+
+fn route_table_has_default_route(route_table: &str) -> bool {
+    route_table.lines().skip(1).any(|line| {
+        let mut fields = line.split_whitespace();
+        let _iface = fields.next();
+        let destination = fields.next();
+        matches!(destination, Some("00000000"))
+    })
 }
 
 #[cfg(test)]
@@ -164,11 +231,43 @@ mod tests {
     #[test]
     fn scrub_event_removes_sensitive_tokens() {
         let scrubbed = scrub_event(
-            "magnet:?xt=urn:btih:abc candidate:1 token=abc turn:relay.example password=secret ok",
+            "url=https://x/?token=abc magnet:?xt=urn:btih:abc candidate:1 ice-pwd=abc turn:relay.example credential=secret ok",
         );
         assert_eq!(
             scrubbed,
-            "[redacted-magnet] [redacted-ice-candidate] [redacted-secret] [redacted-turn] [redacted-secret] ok"
+            "[redacted-secret] [redacted-magnet] [redacted-ice-candidate] [redacted-ice-credential] [redacted-turn] [redacted-secret] ok"
+        );
+    }
+
+    #[test]
+    fn route_table_parser_detects_default_route() {
+        let table = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+eth0\t00000000\t010012AC\t0003\t0\t0\t0\t00000000\t0\t0\t0\n";
+        assert!(route_table_has_default_route(table));
+
+        let table = "\
+Iface\tDestination\tGateway\tFlags\tRefCnt\tUse\tMetric\tMask\tMTU\tWindow\tIRTT\n\
+lo\t0000007F\t00000000\t0001\t0\t0\t0\t000000FF\t0\t0\t0\n";
+        assert!(!route_table_has_default_route(table));
+    }
+
+    #[test]
+    fn netns_profile_reports_route_check() {
+        let policy = EgressPolicy {
+            profile: "tor-socks-netns".to_string(),
+            socks_addr: "127.0.0.1:1".parse().unwrap(),
+            enforce_socks_reachable: false,
+            cache_encryption_required: false,
+        };
+
+        let status = policy.status();
+        assert!(status.fail_closed);
+        assert!(
+            status
+                .checks
+                .iter()
+                .any(|check| check.name == "no_default_route")
         );
     }
 }

@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
 use super::config::BridgeConfig;
-use super::torrent::{download_with_rqbit, download_with_webseed, find_video_file};
+use super::torrent::{
+    download_with_rqbit, download_with_webseed, find_video_file, video_path_from_metadata,
+};
 
 #[derive(Clone, Debug)]
 pub(crate) struct WorkerJob {
@@ -98,6 +100,7 @@ impl ShadowPeerWorker for RqbitWorker {
             .map_err(|error| format!("job {} failed: {error}", job.id))?
         } else {
             download_with_rqbit(
+                &job.id,
                 &job.source,
                 &job.cache_dir,
                 self.socks_addr,
@@ -106,8 +109,10 @@ impl ShadowPeerWorker for RqbitWorker {
             )
             .map_err(|error| format!("job {} failed: {error}", job.id))?
         };
+        let video_path = find_video_file(&job.cache_dir)
+            .or_else(|| video_path_from_metadata(&job.cache_dir, &metadata));
         Ok(WorkerOutput {
-            video_path: find_video_file(&job.cache_dir),
+            video_path,
             metadata: Some(metadata),
         })
     }
@@ -359,6 +364,10 @@ mod tests {
             qbittorrent_password: None,
             egress_profile: "tor-socks".to_string(),
             enforce_egress_policy: false,
+            turn_health_addr: None,
+            require_turn: false,
+            turn_secret: None,
+            turn_uris: vec![],
             advanced_browser_peer_mode: false,
             require_cache_encryption: false,
         }
