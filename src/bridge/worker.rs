@@ -371,6 +371,8 @@ mod tests {
             advanced_browser_peer_mode: false,
             require_cache_encryption: false,
             trust_forwarded_for: false,
+            exit_ip_refresh: Duration::from_secs(300),
+            disable_exit_ip_probe: false,
         }
     }
 }

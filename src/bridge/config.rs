@@ -32,6 +32,8 @@ pub struct BridgeConfig {
     pub advanced_browser_peer_mode: bool,
     pub require_cache_encryption: bool,
     pub trust_forwarded_for: bool,
+    pub exit_ip_refresh: Duration,
+    pub disable_exit_ip_probe: bool,
 }
 
 impl BridgeConfig {
@@ -90,6 +92,8 @@ impl BridgeConfig {
             advanced_browser_peer_mode: env_flag("BRIDGE_ADVANCED_BROWSER_PEER_MODE"),
             require_cache_encryption: env_flag("BRIDGE_REQUIRE_CACHE_ENCRYPTION"),
             trust_forwarded_for: env_flag("BRIDGE_TRUST_FORWARDED_FOR"),
+            exit_ip_refresh: Duration::from_secs(env_u64("BRIDGE_EXIT_IP_REFRESH_SECS", 300)?),
+            disable_exit_ip_probe: env_flag("BRIDGE_DISABLE_EXIT_IP_PROBE"),
         })
     }
 
@@ -285,6 +289,8 @@ mod tests {
             advanced_browser_peer_mode: false,
             require_cache_encryption: false,
             trust_forwarded_for: false,
+            exit_ip_refresh: Duration::from_secs(300),
+            disable_exit_ip_probe: false,
         };
 
         assert!(config.validate().is_err());
@@ -447,6 +453,8 @@ mod tests {
             advanced_browser_peer_mode: false,
             require_cache_encryption: false,
             trust_forwarded_for: false,
+            exit_ip_refresh: Duration::from_secs(300),
+            disable_exit_ip_probe: false,
         }
     }
 }

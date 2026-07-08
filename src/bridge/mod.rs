@@ -3,6 +3,7 @@ mod cache;
 mod client_ip;
 mod config;
 mod egress;
+mod exit_ip;
 mod http;
 mod job;
 mod magnet;
