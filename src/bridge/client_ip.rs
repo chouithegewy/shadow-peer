@@ -20,8 +20,11 @@ impl ClientIpSource {
 }
 
 /// Resolve the real client IP. When `trust_forwarded` is set (bridge is behind a
-/// known reverse proxy), prefer the leftmost `X-Forwarded-For` entry, then
-/// `X-Real-IP`; otherwise, and on any parse failure, use the socket address.
+/// single trusted, appending reverse proxy), prefer `X-Real-IP` (which nginx sets
+/// to `$remote_addr` and is not client-spoofable), then the *rightmost*
+/// `X-Forwarded-For` entry (the value the trusted proxy appended — the leftmost
+/// entry is attacker-controlled and must never be trusted); otherwise, and on any
+/// parse failure, use the socket address.
 pub(crate) fn client_ip(
     headers: &HeaderMap,
     socket: SocketAddr,
@@ -29,21 +32,21 @@ pub(crate) fn client_ip(
 ) -> (IpAddr, ClientIpSource) {
     if trust_forwarded {
         if let Some(ip) = headers
-            .get("x-forwarded-for")
-            .and_then(|value| value.to_str().ok())
-            .and_then(|value| value.split(',').next())
-            .map(str::trim)
-            .and_then(|value| value.parse::<IpAddr>().ok())
-        {
-            return (ip, ClientIpSource::XForwardedFor);
-        }
-        if let Some(ip) = headers
             .get("x-real-ip")
             .and_then(|value| value.to_str().ok())
             .map(str::trim)
             .and_then(|value| value.parse::<IpAddr>().ok())
         {
             return (ip, ClientIpSource::XRealIp);
+        }
+        if let Some(ip) = headers
+            .get("x-forwarded-for")
+            .and_then(|value| value.to_str().ok())
+            .and_then(|value| value.split(',').next_back())
+            .map(str::trim)
+            .and_then(|value| value.parse::<IpAddr>().ok())
+        {
+            return (ip, ClientIpSource::XForwardedFor);
         }
     }
     (socket.ip(), ClientIpSource::Socket)
@@ -77,10 +80,10 @@ mod tests {
     }
 
     #[test]
-    fn trusted_uses_leftmost_forwarded_for() {
+    fn trusted_uses_rightmost_forwarded_for() {
         let h = headers(&[("x-forwarded-for", "203.0.113.7, 10.0.0.1")]);
         let (ip, source) = client_ip(&h, socket(), true);
-        assert_eq!(ip, "203.0.113.7".parse::<IpAddr>().unwrap());
+        assert_eq!(ip, "10.0.0.1".parse::<IpAddr>().unwrap());
         assert_eq!(source, ClientIpSource::XForwardedFor);
     }
 
@@ -103,6 +106,17 @@ mod tests {
     #[test]
     fn trusted_malformed_forwarded_for_uses_x_real_ip() {
         let h = headers(&[("x-forwarded-for", "not-an-ip"), ("x-real-ip", "198.51.100.9")]);
+        let (ip, source) = client_ip(&h, socket(), true);
+        assert_eq!(ip, "198.51.100.9".parse::<IpAddr>().unwrap());
+        assert_eq!(source, ClientIpSource::XRealIp);
+    }
+
+    #[test]
+    fn trusted_x_real_ip_wins_over_forwarded_for() {
+        let h = headers(&[
+            ("x-real-ip", "198.51.100.9"),
+            ("x-forwarded-for", "203.0.113.7, 10.0.0.1"),
+        ]);
         let (ip, source) = client_ip(&h, socket(), true);
         assert_eq!(ip, "198.51.100.9".parse::<IpAddr>().unwrap());
         assert_eq!(source, ClientIpSource::XRealIp);
